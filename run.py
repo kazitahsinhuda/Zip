@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks: syntax of every file, calendar/title rules, module references.
-Needs a Lua 5.3/5.4 shared library. Does NOT emulate Roblox."""
+Needs a Lua 5.3/5.4 shared library. The simulation (tests/sim.lua) is a rough fake of Roblox, not the real engine."""
 import ctypes, ctypes.util, glob, os, re, sys
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 lib = ctypes.CDLL(ctypes.util.find_library("lua5.4") or "liblua5.4.so.0")
@@ -84,4 +84,7 @@ server = "".join(mods.values())
 handled = set(re.findall(r'(?:Core\.action|^action)\("(\w+)"', server, re.M))
 print("client actions without handler:", sorted(sent - handled) or "none")
 fail += len(sent - handled)
+sys.stdout.flush()
+err = lua('if dofile("tests/scenario.lua") > 0 then io.flush() error("simulation failed") end io.flush()')
+if err: print(err); fail += 1
 sys.exit(1 if fail else 0)

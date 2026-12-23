@@ -6,6 +6,7 @@ local Config = require(RS.Shared.Config)
 local Calendar = require(RS.Shared.Calendar)
 local Data = require(script.Parent.Data)
 local Core = require(script.Parent.Core)
+local Guard = require(script.Parent.Guard)
 local World = require(script.Parent.World)
 local NPCs = require(script.Parent.NPCs)
 local Ships = require(script.Parent.Ships)
@@ -36,7 +37,10 @@ function Events.current(now)
 		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then list[e.id] = e end
 	end
 	for _, e in pairs(Events.overrides.force) do
-		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then list[e.id] = e end
+		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then
+			for id, other in pairs(list) do if other.kind == e.kind then list[id] = nil end end
+			list[e.id] = e
+		end
 	end
 	return list
 end
@@ -61,7 +65,7 @@ end
 
 function Events.contribute(player, event, points)
 	local data = Data.get(player)
-	if not data or not Events.active[event.id] then return end
+	if not data or not Events.active[event.id] or os.time() >= event.finish or points <= 0 then return end
 	local c = data.contrib[event.id] or { points = 0, kind = event.kind, finish = event.finish }
 	c.points = c.points + points
 	data.contrib[event.id] = c
@@ -118,7 +122,7 @@ local tick = {}
 
 function tick.MarineInvasion(e)
 	local hq = World.hq
-	npc(e, "gate", 900, { name = "Fortress Gate", faction = "Marine", hp = 20000, damage = 0, scale = 8, static = true, pos = hq + Vector3.new(0, 0, -80), reward = { berries = 3000, xp = 800, rep = 100 } })
+	npc(e, "gate", 900, { name = "Fortress Gate", faction = "Marine", hp = 20000, damage = 0, scale = 8, static = true, blockout = true, pos = hq + Vector3.new(0, 0, -80), reward = { berries = 3000, xp = 800, rep = 100 } })
 	for i = 1, 3 do
 		npc(e, "mc" .. i, 120, { name = "Marine Commander", faction = "Marine", boss = true, hp = 1500, damage = 20, scale = 1.6, pos = hq + Vector3.new(i * 40 - 80, 0, -130), reward = { berries = 800, xp = 300, rep = 60 } })
 		npc(e, "pc" .. i, 120, { name = "Raider Commander", faction = "Pirate", boss = true, hp = 1500, damage = 20, scale = 1.6, pos = hq + Vector3.new(i * 40 - 80, 0, 130), reward = { berries = 800, xp = 300, rep = 60 } })
@@ -157,8 +161,6 @@ function tick.WrathOfTheOcean(e)
 	local n = 0
 	for model, ship in pairs(Ships.active) do
 		if ship.owner then
-			local _, speed = Calendar.weather(now)
-			Ships.speedFactor = speed
 			n = n + 1
 			local key = "s" .. ship.owner.UserId
 			local beast = npc(e, key, 180, { name = "Abyss Serpent", faction = "Beast", hp = 2500, damage = 25, scale = 5, static = true, pos = model:GetPivot().Position + Vector3.new(90, -6, 0), reward = { berries = 4000, xp = 900, rep = 100 } })
@@ -212,7 +214,7 @@ local function finish(e)
 		for _, p in pairs(b.parts) do p:Destroy() end
 		spawned[e.id] = nil
 	end
-	if e.kind == "MarineInvasion" then Events.sides = {} end
+	if e.kind == "MarineInvasion" then Events.sides, Events.scores = {}, {} end
 	Core.broadcast("Event ended: " .. e.kind)
 	task.spawn(Events.log, "end:" .. e.id, e.kind .. " ended")
 end
@@ -243,6 +245,7 @@ Core.action("joinInvasion", { "string" }, 5, function(player, data, side)
 	Events.sides[player] = Events.sides[player] or side
 	if player.Character then
 		local z = Events.sides[player] == "Marine" and -220 or 220
+		Guard.allow(player, 3)
 		player.Character:PivotTo(CFrame.new(World.hq + Vector3.new(0, 10, z)))
 	end
 end)
@@ -283,19 +286,26 @@ function Events.start()
 	Events.reload()
 	pcall(function() MessagingService:SubscribeAsync("events", Events.reload) end)
 
+	game:BindToClose(function()
+		for key, value in pairs(pendingScore) do
+			pcall(function() store:IncrementAsync("score_" .. key, math.floor(value)) end)
+		end
+	end)
 	task.spawn(function()
 		local n = 0
-		while true do
+		local function step()
 			local now = os.time()
 			local current = Events.current(now)
-			for id, e in pairs(current) do if not Events.active[id] then begin(e) end end
 			for id, e in pairs(Events.active) do if not current[id] then finish(e) end end
+			for id, e in pairs(current) do if not Events.active[id] then begin(e) end end
 			for _, e in pairs(Events.active) do
 				local ok, err = pcall(tick[e.kind], e)
 				if not ok then warn("[Events] " .. tostring(err)) end
 			end
 			Activities.finalPeriod = Calendar.finalPeriod(now, Config.FinalPeriodDays)
 			n = n + 1
+			local _, speed = Calendar.weather(now)
+			Ships.speedFactor = speed
 			if n % 6 == 0 then
 				for _, p in ipairs(Players:GetPlayers()) do
 					local d = Data.get(p)
@@ -312,6 +322,10 @@ function Events.start()
 				end
 			end
 			if n % 12 == 0 then Events.reload() end
+		end
+		while true do
+			local ok, err = pcall(step)
+			if not ok then warn("[Events] " .. tostring(err)) end
 			task.wait(5)
 		end
 	end)

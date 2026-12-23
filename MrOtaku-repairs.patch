@@ -1,0 +1,1446 @@
+diff -ruN MrOtaku.before/README.md MrOtaku/README.md
+--- MrOtaku.before/README.md	2026-12-23 12:57:57.784073852 +0000
++++ MrOtaku/README.md	2026-12-23 12:59:38.338357516 +0000
+@@ -32,3 +32,15 @@
+ ## Assets
+ There are no external models, sounds, animations or images. Everything is built from parts and terrain.
+ To replace a blockout, edit `World.lua` (islands), `Ships.lua` `build()` or `NPCs.lua` `spawn()`; keep part names, seats and prompts.
++
++## Changes in the repair pass
++- New `Services/Guard.lua`: server movement checks (revert, log, kick after 12 strikes in 5 min; never bans). Tune the limits at the top.
++- NPCs use real R15 rigs built at startup (blockout fallback). Default Roblox animation ids: verify they play.
++  Extend with `NPCs.register(name, fn)` and `behaviour = name` in a spawn spec (for dialogue, trainers, bosses).
++- Ships: momentum, hull/island/map-edge collision, stranger seat ejection, Dock button, persistent hull damage.
++
++## Tests
++`python3 tests/run.py` (needs a Lua 5.3/5.4 shared library): syntax, calendar and title rules, references, and a simulation
++(`tests/sim.lua`, a rough fake of Roblox) that runs server and client. Passing it does not prove it works in Roblox.
++
++Rojo build: `rojo build -o MrOtaku.rbxlx` (not yet run; Rojo was unavailable).
+diff -ruN MrOtaku.before/docs/STATUS.md MrOtaku/docs/STATUS.md
+--- MrOtaku.before/docs/STATUS.md	2026-12-23 12:57:57.784061338 +0000
++++ MrOtaku/docs/STATUS.md	2026-12-23 12:59:38.351475133 +0000
+@@ -18,7 +18,7 @@
+ 
+ ## Incomplete or missing
+ - Islands are generic blockouts: no distinct Wano/Egghead-scale architecture or cultures
+-- No art, animations, sound or music; NPCs are two-part figures that do not animate
++- No art, animations, sound or music; NPCs are plain R15 rigs with default animations (beasts and the gate are still blockouts)
+ - No NPC dialogue, story or lore
+ - No training areas
+ - No crew achievements or formal crew wars
+@@ -30,7 +30,8 @@
+ - No monetisation
+ 
+ ## Known limitations and risks
+-- **No speed/teleport/fly anti-cheat.** Exploiters could cheat exploration, territory and positioning
++- Movement checks are basic (speed, teleport, hovering). Slow speed hacks under 30 studs/s, noclip and combat macros are not detected; thresholds need tuning on real latency
++- A player next to the Abyss Serpent is "under fire" and cannot dock until they sail away
+ - Ships are moved by script: characters can ride only while seated; steering with anchored VehicleSeats needs Studio verification
+ - Ship collision is a simple island-radius check; no ship-to-ship collision
+ - Each server runs its own battle; schedules, scores, overrides, territory, gifts, announcements and rankings are shared
+@@ -42,8 +43,11 @@
+ - Performance on low-end phones is unmeasured
+ 
+ ## Test status
+-Done: Lua syntax check of all files; calendar rules for 2026-2030; title tie/vacancy rules; module reference and client-to-server action checks.
+-Not done: anything in Roblox (physics, UI layout, DataStores, MessagingService, multiplayer, mobile, performance).
++**Verified in a simulation only:** startup, profile load and rejoin, purchases, crews, trade, ship launch/move/damage/stranger ejection, teleport revert, melee on an NPC, all five events starting and paying once, non-admin rejection, offline reward on return, Pirate King crowning from seeded data, client rendering every tab.
++
++**Statically checked:** syntax, module references, client-to-server action names, calendar rules.
++
++**Untested:** anything real Roblox does (physics, seats, pathfinding, animations, UI layout, DataStore limits, MessagingService across servers, phones, performance), Rojo build, session-lock contention, shutdown saving.
+ 
+ ## Studio test checklist
+ 1. Server starts with no errors; you spawn at Port Sunrise
+@@ -54,3 +58,7 @@
+ 6. Confirm a non-admin gets no Admin tab
+ 7. Two live servers: announcements, gifts, rankings
+ 8. Title finalisation only happens after a year ends; to test earlier, seed a past year’s ordered stores under a test DataPrefix, lower the minimums and set FirstSeasonYear to that year
++9. NPCs appear as rigged characters, walk, animate, attack, respawn and path around buildings
++10. Steer a ship from the helm (phone and PC); ram islands and other ships; let a stranger touch a seat
++11. With lag (Studio network settings), sprint, dash, fall, sail and respawn: no false corrections in Output
++12. Join a second server immediately after leaving the first: progress intact; shut a server down and rejoin
+diff -ruN MrOtaku.before/src/client/Main.client.lua MrOtaku/src/client/Main.client.lua
+--- MrOtaku.before/src/client/Main.client.lua	2026-12-23 12:57:57.784028886 +0000
++++ MrOtaku/src/client/Main.client.lua	2026-12-23 12:57:57.812414941 +0000
+@@ -118,9 +118,9 @@
+ 	if s.faction == "Pirate" then row("Black market: " .. s.market.name .. " for " .. s.market.price, { { "Buy", function() send("blackMarket") end } }) end
+ end
+ function pages.Ships(s)
+-	row("Board a crew ship near you", { { "Board", function() send("boardShip") end } })
++	row("Your ship and crew ships", { { "Board", function() send("boardShip") end }, { "Dock", function() send("dock") end } })
+ 	for i, ship in ipairs(s.ships) do
+-		row(ship.class .. " +" .. ship.upgrade .. (i == s.activeShip and " [last used]" or ""),
++		row(ship.class .. " +" .. ship.upgrade .. ((ship.damage or 0) > 0 and " (damaged)" or "") .. (i == s.activeShip and " [last used]" or ""),
+ 			{ { "Launch", function() send("spawnShip", i); window.Visible = false end }, { "Upgrade", function() send("upgradeShip", i) end } })
+ 	end
+ 	for _, name in ipairs({ "Sloop", "Brigantine", "Galleon", "Leviathan" }) do
+@@ -299,9 +299,11 @@
+ 			hudText.Text = string.format("%s %s  Lv %d\nBerries %d\nHP %d  |  %s\n%s / %s", state.faction, state.rank, state.level, state.berries,
+ 				hum and math.ceil(hum.Health) or 0, weather, state.sword, state.power == "" and "no power" or state.power)
+ 			bar.Size = UDim2.fromScale(hum and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 0, 1)
+-			local e = state.events[1]
++			local e, nextUp
++			for _, v in ipairs(state.events) do if v.finish > now and (not e or v.finish < e.finish) then e = v end end
++			for _, v in ipairs(state.upcoming) do if v.start > now and (not nextUp or v.start < nextUp.start) then nextUp = v end end
+ 			if e then banner.Text = e.kind .. " ends in " .. duration(e.finish - now)
+-			else banner.Text = state.upcoming[1].kind .. " in " .. duration(state.upcoming[1].start - now) end
++			elseif nextUp then banner.Text = nextUp.kind .. " in " .. duration(nextUp.start - now) end
+ 		end
+ 		task.wait(1)
+ 	end
+diff -ruN MrOtaku.before/src/server/Main.server.lua MrOtaku/src/server/Main.server.lua
+--- MrOtaku.before/src/server/Main.server.lua	2026-12-23 12:57:57.784013957 +0000
++++ MrOtaku/src/server/Main.server.lua	2026-12-23 12:57:57.811275049 +0000
+@@ -24,5 +24,6 @@
+ NPCs.start(World)
+ Ships.start()
+ Combat.start()
++require(S.Guard).start()
+ Data.start() -- last, so every load hook is registered
+ print("[MrOtaku] server ready")
+diff -ruN MrOtaku.before/src/server/Services/Activities.lua MrOtaku/src/server/Services/Activities.lua
+--- MrOtaku.before/src/server/Services/Activities.lua	2026-12-23 12:57:57.783976904 +0000
++++ MrOtaku/src/server/Services/Activities.lua	2026-12-23 12:59:22.897895936 +0000
+@@ -4,6 +4,7 @@
+ local Config = require(RS.Shared.Config)
+ local Data = require(script.Parent.Data)
+ local Core = require(script.Parent.Core)
++local Guard = require(script.Parent.Guard)
+ local World = require(script.Parent.World)
+ local Combat = require(script.Parent.Combat)
+ local NPCs = require(script.Parent.NPCs)
+@@ -51,7 +52,7 @@
+ local clueNames = {}
+ World.onPrompt = function(player, h)
+ 	local data, hrp = Data.get(player), Combat.rootOf(player)
+-	if not data or not hrp or (hrp.Position - h.pos).Magnitude > 20 then return end
++	if not data or not hrp or Guard.flagged(player) or (hrp.Position - h.pos).Magnitude > 20 then return end
+ 	if h.kind == "chest" then
+ 		if (data.cooldowns[h.id] or 0) > os.time() then Core.notify(player, "Already looted. It refills daily."); return end
+ 		data.cooldowns[h.id] = os.time() + 86400
+@@ -184,7 +185,7 @@
+ 		local d, o = Data.get(p), Combat.rootOf(p)
+ 		if d and o and d.faction == "Pirate" and d.bounty > 0 then
+ 			local line = p.Name .. ": bounty " .. d.bounty
+-			if A.finalPeriod and data.faction == "Marine" then line = line .. string.format(" at X %d, Z %d", o.Position.X, o.Position.Z) end
++			if A.finalPeriod and data.faction == "Marine" then line = line .. string.format(" at X %d, Z %d", math.floor(o.Position.X), math.floor(o.Position.Z)) end
+ 			table.insert(snap.intel, line)
+ 		end
+ 	end
+@@ -194,7 +195,7 @@
+ 			local d = (p.pos - hrp.Position).Magnitude
+ 			if d < dist and (data.cooldowns["chest_" .. p.id] or 0) <= os.time() and p.kind ~= "fortress" then best, dist = p, d end
+ 		end
+-		if best then table.insert(snap.intel, string.format("Treasure chart: possible haul at %s (X %d, Z %d)", best.name, best.pos.X, best.pos.Z)) end
++		if best then table.insert(snap.intel, string.format("Treasure chart: possible haul at %s (X %d, Z %d)", best.name, math.floor(best.pos.X), math.floor(best.pos.Z))) end
+ 	end
+ end
+ 
+@@ -213,7 +214,7 @@
+ 			local year = os.date("!*t").year
+ 			for _, player in ipairs(Players:GetPlayers()) do
+ 				local data, hrp = Data.get(player), Combat.rootOf(player)
+-				if data and hrp then
++				if data and hrp and not Guard.flagged(player) then
+ 					for _, p in ipairs(World.pois) do
+ 						if data.discovered[p.id] ~= year and (hrp.Position - p.pos).Magnitude < p.radius + 20 then
+ 							local first = data.discovered[p.id] == nil
+diff -ruN MrOtaku.before/src/server/Services/Combat.lua MrOtaku/src/server/Services/Combat.lua
+--- MrOtaku.before/src/server/Services/Combat.lua	2026-12-23 12:57:57.783951582 +0000
++++ MrOtaku/src/server/Services/Combat.lua	2026-12-23 12:57:57.811173752 +0000
+@@ -3,6 +3,7 @@
+ local Config = require(RS.Shared.Config)
+ local Data = require(script.Parent.Data)
+ local Core = require(script.Parent.Core)
++local Guard = require(script.Parent.Guard)
+ local NPCs = require(script.Parent.NPCs)
+ local World = require(script.Parent.World)
+ 
+@@ -22,12 +23,12 @@
+ 	return r
+ end
+ 
+-function Combat.canHarm(a, b)
++-- pa/pb let ships be judged by their own position, even when the owner is away from them.
++function Combat.hostile(a, b, pa, pb)
+ 	local da, db = Data.get(a), Data.get(b)
+-	local ra, rb = rootOf(a), rootOf(b)
+-	if not (da and db and ra and rb) or a == b then return false end
++	if not (da and db) or a == b then return false end
+ 	if Combat.duels[a] == b then return true end
+-	if World.inSafeZone(ra.Position) or World.inSafeZone(rb.Position) then return false end
++	if World.inSafeZone(pa) or World.inSafeZone(pb) then return false end
+ 	if da.allies[tostring(b.UserId)] then return false end
+ 	if da.crewId ~= "" and da.crewId == db.crewId then return false end
+ 	local side
+@@ -37,6 +38,11 @@
+ 	return da.faction ~= db.faction
+ end
+ 
++function Combat.canHarm(a, b)
++	local ra, rb = rootOf(a), rootOf(b)
++	return ra ~= nil and rb ~= nil and Combat.hostile(a, b, ra.Position, rb.Position)
++end
++
+ local function hitPlayer(attacker, victim, amount)
+ 	local data = Data.get(victim)
+ 	local _, hum = rootOf(victim)
+@@ -81,16 +87,20 @@
+ Core.action("attack", {}, 0.2, function(player, data)
+ 	local hrp = rootOf(player)
+ 	local w = Config.Swords[data.sword]
+-	if not hrp or not w or not ready(player, "melee", w.cooldown) then return end
++	if not hrp or not w or Guard.flagged(player) or not ready(player, "melee", w.cooldown) then return end
+ 	if strike(player, hrp.Position, w.range, w.damage * scale(data, data.sword), hrp.CFrame.LookVector) then train(data, data.sword) end
+ end)
+ 
+ Core.action("power", {}, 0.5, function(player, data)
+ 	local hrp = rootOf(player)
+ 	local p = Config.Powers[data.power]
+-	if not hrp or not p or not ready(player, "power", p.cooldown) then return end
++	if not hrp or not p or Guard.flagged(player) or not ready(player, "power", p.cooldown) then return end
+ 	if p.dash then
+-		local hit = workspace:Raycast(hrp.Position, hrp.CFrame.LookVector * p.dash)
++		local params = RaycastParams.new()
++		params.FilterType = Enum.RaycastFilterType.Exclude
++		params.FilterDescendantsInstances = { player.Character }
++		local hit = workspace:Raycast(hrp.Position, hrp.CFrame.LookVector * p.dash, params)
++		Guard.allow(player, 1.5)
+ 		local dist = hit and math.max(0, hit.Distance - 3) or p.dash
+ 		player.Character:PivotTo(hrp.CFrame + hrp.CFrame.LookVector * dist)
+ 	end
+diff -ruN MrOtaku.before/src/server/Services/Core.lua MrOtaku/src/server/Services/Core.lua
+--- MrOtaku.before/src/server/Services/Core.lua	2026-12-23 12:57:57.783926431 +0000
++++ MrOtaku/src/server/Services/Core.lua	2026-12-23 12:59:22.898306903 +0000
+@@ -17,11 +17,11 @@
+ 	Core.actions[name] = { types = types, cooldown = cooldown, fn = fn }
+ end
+ 
+-local last = {}
++local last, busy = {}, {}
+ actionRemote.OnServerEvent:Connect(function(player, name, ...)
+ 	if type(name) ~= "string" then return end
+ 	local a, data = Core.actions[name], Data.get(player)
+-	if not a or not data then return end
++	if not a or not data or busy[player] then return end
+ 	local args = { ... }
+ 	for i, t in ipairs(a.types) do
+ 		local v = args[i]
+@@ -32,10 +32,14 @@
+ 	local mine = last[player] or {}; last[player] = mine
+ 	if os.clock() - (mine[name] or 0) < a.cooldown then return end
+ 	mine[name] = os.clock()
+-	a.fn(player, data, table.unpack(args, 1, #a.types))
++	-- one action at a time per player, so actions that yield cannot be double-spent
++	if name ~= "attack" then busy[player] = true end
++	local ok, err = pcall(a.fn, player, data, table.unpack(args, 1, #a.types))
++	if name ~= "attack" then busy[player] = nil end
++	if not ok then warn("[Action " .. name .. "] " .. tostring(err)) end
+ 	if name ~= "attack" then Core.push(player) end
+ end)
+-Players.PlayerRemoving:Connect(function(p) last[p] = nil end)
++Players.PlayerRemoving:Connect(function(p) last[p], busy[p] = nil, nil end)
+ 
+ function Core.push(player)
+ 	local data = Data.get(player)
+@@ -47,7 +51,10 @@
+ 		snap[k] = data[k]
+ 	end
+ 	snap.rank = Core.rank(data)
+-	for _, fn in ipairs(Core.snapshotHooks) do fn(player, data, snap) end
++	for _, fn in ipairs(Core.snapshotHooks) do
++		local ok, err = pcall(fn, player, data, snap)
++		if not ok then warn("[Snapshot] " .. tostring(err)) end
++	end
+ 	stateRemote:FireClient(player, snap)
+ end
+ 
+diff -ruN MrOtaku.before/src/server/Services/Data.lua MrOtaku/src/server/Services/Data.lua
+--- MrOtaku.before/src/server/Services/Data.lua	2026-12-23 12:57:57.783919648 +0000
++++ MrOtaku/src/server/Services/Data.lua	2026-12-23 12:57:57.811382983 +0000
+@@ -32,50 +32,61 @@
+ 	return false
+ end
+ 
++local releasing, inflight = {}, 0
++
+ local function load(player)
+-	local locked = false
+-	local ok, data = retry(function()
+-		return store:UpdateAsync("p_" .. player.UserId, function(old)
+-			old = old or template()
+-			local lock = old.lock
+-			if lock and lock.server ~= server and os.time() - lock.time < LOCK_SECONDS then
+-				locked = true
+-				return nil
+-			end
+-			locked = false
+-			old.lock = { server = server, time = os.time() }
+-			return old
++	local data, locked
++	-- A server hop can arrive before the old server releases the lock, so wait for it.
++	for _ = 1, 5 do
++		local ok, result = retry(function()
++			return store:UpdateAsync("p_" .. player.UserId, function(old)
++				old = old or template()
++				local lock = old.lock
++				locked = lock ~= nil and lock.server ~= server and os.time() - lock.time < LOCK_SECONDS
++				if locked then return nil end
++				old.lock = { server = server, time = os.time() }
++				return old
++			end)
+ 		end)
+-	end)
+-	if not ok or locked or not data then
++		data = ok and result or nil
++		if not ok or not locked or not player.Parent then break end
++		task.wait(7)
++	end
++	if not data or locked then
+ 		player:Kick("Your save could not be opened safely. Please rejoin in a few minutes.")
+ 		return
+ 	end
+ 	for k, v in pairs(template()) do
+ 		if data[k] == nil then data[k] = v end
+ 	end
+-	if not player.Parent then
+-		Data.profiles[player] = data
+-		Data.save(player, true)
+-		return
+-	end
+ 	Data.profiles[player] = data
++	if not player.Parent then Data.save(player, true); return end
+ 	for _, fn in ipairs(Data.onLoaded) do task.spawn(fn, player, data) end
+ end
+ 
+ function Data.save(player, release)
+ 	local data = Data.profiles[player]
+ 	if not data then return false end
++	if releasing[data] and not release then return false end -- never re-lock a released profile
++	if release then releasing[data] = true end
+ 	for _, fn in ipairs(Data.beforeSave) do pcall(fn, player, data) end
++	inflight = inflight + 1
++	local stolen = false
+ 	local ok = retry(function()
+ 		store:UpdateAsync("p_" .. player.UserId, function(old)
+-			if old and old.lock and old.lock.server ~= server then return nil end
++			stolen = old ~= nil and old.lock ~= nil and old.lock.server ~= server
++			if stolen or (releasing[data] and not release) then return nil end
+ 			data.lock = (not release) and { server = server, time = os.time() } or nil
+ 			return data
+ 		end)
+ 	end)
++	inflight = inflight - 1
+ 	if release then Data.profiles[player] = nil end
+-	return ok
++	if stolen and player.Parent then
++		Data.profiles[player] = nil
++		player:Kick("Your save is open on another server.")
++	end
++	return ok and not stolen
+ end
+ 
+ function Data.get(player) return Data.profiles[player] end
+@@ -97,7 +108,7 @@
+ 			task.spawn(function() Data.save(p, true); pending = pending - 1 end)
+ 		end
+ 		local t = os.clock()
+-		while pending > 0 and os.clock() - t < 25 do task.wait(0.2) end
++		while (pending > 0 or inflight > 0) and os.clock() - t < 25 do task.wait(0.2) end
+ 	end)
+ end
+ return Data
+diff -ruN MrOtaku.before/src/server/Services/Events.lua MrOtaku/src/server/Services/Events.lua
+--- MrOtaku.before/src/server/Services/Events.lua	2026-12-23 12:57:57.783984929 +0000
++++ MrOtaku/src/server/Services/Events.lua	2026-12-23 12:59:22.898025908 +0000
+@@ -6,6 +6,7 @@
+ local Calendar = require(RS.Shared.Calendar)
+ local Data = require(script.Parent.Data)
+ local Core = require(script.Parent.Core)
++local Guard = require(script.Parent.Guard)
+ local World = require(script.Parent.World)
+ local NPCs = require(script.Parent.NPCs)
+ local Ships = require(script.Parent.Ships)
+@@ -36,7 +37,10 @@
+ 		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then list[e.id] = e end
+ 	end
+ 	for _, e in pairs(Events.overrides.force) do
+-		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then list[e.id] = e end
++		if Calendar.isActive(e, now) and not Events.overrides.stop[e.id] then
++			for id, other in pairs(list) do if other.kind == e.kind then list[id] = nil end end
++			list[e.id] = e
++		end
+ 	end
+ 	return list
+ end
+@@ -61,7 +65,7 @@
+ 
+ function Events.contribute(player, event, points)
+ 	local data = Data.get(player)
+-	if not data or not Events.active[event.id] then return end
++	if not data or not Events.active[event.id] or os.time() >= event.finish or points <= 0 then return end
+ 	local c = data.contrib[event.id] or { points = 0, kind = event.kind, finish = event.finish }
+ 	c.points = c.points + points
+ 	data.contrib[event.id] = c
+@@ -118,7 +122,7 @@
+ 
+ function tick.MarineInvasion(e)
+ 	local hq = World.hq
+-	npc(e, "gate", 900, { name = "Fortress Gate", faction = "Marine", hp = 20000, damage = 0, scale = 8, static = true, pos = hq + Vector3.new(0, 0, -80), reward = { berries = 3000, xp = 800, rep = 100 } })
++	npc(e, "gate", 900, { name = "Fortress Gate", faction = "Marine", hp = 20000, damage = 0, scale = 8, static = true, blockout = true, pos = hq + Vector3.new(0, 0, -80), reward = { berries = 3000, xp = 800, rep = 100 } })
+ 	for i = 1, 3 do
+ 		npc(e, "mc" .. i, 120, { name = "Marine Commander", faction = "Marine", boss = true, hp = 1500, damage = 20, scale = 1.6, pos = hq + Vector3.new(i * 40 - 80, 0, -130), reward = { berries = 800, xp = 300, rep = 60 } })
+ 		npc(e, "pc" .. i, 120, { name = "Raider Commander", faction = "Pirate", boss = true, hp = 1500, damage = 20, scale = 1.6, pos = hq + Vector3.new(i * 40 - 80, 0, 130), reward = { berries = 800, xp = 300, rep = 60 } })
+@@ -157,8 +161,6 @@
+ 	local n = 0
+ 	for model, ship in pairs(Ships.active) do
+ 		if ship.owner then
+-			local _, speed = Calendar.weather(now)
+-			Ships.speedFactor = speed
+ 			n = n + 1
+ 			local key = "s" .. ship.owner.UserId
+ 			local beast = npc(e, key, 180, { name = "Abyss Serpent", faction = "Beast", hp = 2500, damage = 25, scale = 5, static = true, pos = model:GetPivot().Position + Vector3.new(90, -6, 0), reward = { berries = 4000, xp = 900, rep = 100 } })
+@@ -212,7 +214,7 @@
+ 		for _, p in pairs(b.parts) do p:Destroy() end
+ 		spawned[e.id] = nil
+ 	end
+-	if e.kind == "MarineInvasion" then Events.sides = {} end
++	if e.kind == "MarineInvasion" then Events.sides, Events.scores = {}, {} end
+ 	Core.broadcast("Event ended: " .. e.kind)
+ 	task.spawn(Events.log, "end:" .. e.id, e.kind .. " ended")
+ end
+@@ -243,6 +245,7 @@
+ 	Events.sides[player] = Events.sides[player] or side
+ 	if player.Character then
+ 		local z = Events.sides[player] == "Marine" and -220 or 220
++		Guard.allow(player, 3)
+ 		player.Character:PivotTo(CFrame.new(World.hq + Vector3.new(0, 10, z)))
+ 	end
+ end)
+@@ -283,19 +286,26 @@
+ 	Events.reload()
+ 	pcall(function() MessagingService:SubscribeAsync("events", Events.reload) end)
+ 
++	game:BindToClose(function()
++		for key, value in pairs(pendingScore) do
++			pcall(function() store:IncrementAsync("score_" .. key, math.floor(value)) end)
++		end
++	end)
+ 	task.spawn(function()
+ 		local n = 0
+-		while true do
++		local function step()
+ 			local now = os.time()
+ 			local current = Events.current(now)
+-			for id, e in pairs(current) do if not Events.active[id] then begin(e) end end
+ 			for id, e in pairs(Events.active) do if not current[id] then finish(e) end end
++			for id, e in pairs(current) do if not Events.active[id] then begin(e) end end
+ 			for _, e in pairs(Events.active) do
+ 				local ok, err = pcall(tick[e.kind], e)
+ 				if not ok then warn("[Events] " .. tostring(err)) end
+ 			end
+ 			Activities.finalPeriod = Calendar.finalPeriod(now, Config.FinalPeriodDays)
+ 			n = n + 1
++			local _, speed = Calendar.weather(now)
++			Ships.speedFactor = speed
+ 			if n % 6 == 0 then
+ 				for _, p in ipairs(Players:GetPlayers()) do
+ 					local d = Data.get(p)
+@@ -312,6 +322,10 @@
+ 				end
+ 			end
+ 			if n % 12 == 0 then Events.reload() end
++		end
++		while true do
++			local ok, err = pcall(step)
++			if not ok then warn("[Events] " .. tostring(err)) end
+ 			task.wait(5)
+ 		end
+ 	end)
+diff -ruN MrOtaku.before/src/server/Services/Guard.lua MrOtaku/src/server/Services/Guard.lua
+--- MrOtaku.before/src/server/Services/Guard.lua	1970-01-01 00:00:00.000000000 +0000
++++ MrOtaku/src/server/Services/Guard.lua	2026-12-23 12:57:57.815074088 +0000
+@@ -0,0 +1,73 @@
++-- Server-side movement checks. Corrects and logs; kicks only on repeated abuse, never bans.
++local Players = game:GetService("Players")
++local Guard = {}
++local track = {}
++
++local FOOT_SPEED, SEAT_SPEED, SLACK = 30, 110, 14 -- studs/s (walk speed is 16), studs
++local KICK_STRIKES, WINDOW = 12, 300
++
++local function state(player)
++	track[player] = track[player] or { strikes = {}, bad = 0, air = 0, grace = 0, flagged = false }
++	return track[player]
++end
++
++-- Call before any server-caused teleport.
++function Guard.allow(player, seconds)
++	local s = state(player)
++	s.grace, s.good, s.bad, s.flagged = os.clock() + seconds, nil, 0, false
++end
++
++function Guard.flagged(player) return track[player] ~= nil and track[player].flagged end
++
++local function correct(player, s, reason)
++	local now = os.clock()
++	table.insert(s.strikes, now)
++	while s.strikes[1] and now - s.strikes[1] > WINDOW do table.remove(s.strikes, 1) end
++	warn(string.format("[Guard] %s (%d): %s, strike %d", player.Name, player.UserId, reason, #s.strikes))
++	if s.good then player.Character:PivotTo(s.good) end
++	s.bad, s.air, s.flagged = 0, 0, false
++	if #s.strikes >= KICK_STRIKES then player:Kick("Disconnected: repeated abnormal movement. Please rejoin.") end
++end
++
++function Guard.check(player, dt)
++	local char = player.Character
++	local hrp = char and char:FindFirstChild("HumanoidRootPart")
++	local hum = char and char:FindFirstChildOfClass("Humanoid")
++	if not hrp or not hum or hum.Health <= 0 then return end
++	local s, now = state(player), os.clock()
++	if not s.good or now < s.grace then s.good, s.at, s.flagged, s.bad, s.air = hrp.CFrame, now, false, 0, 0; return end
++	local move = hrp.Position - s.good.Position
++	local flat = Vector3.new(move.X, 0, move.Z).Magnitude
++	local limit = (hum.SeatPart and SEAT_SPEED or FOOT_SPEED) * math.min(now - s.at, 2) + SLACK
++	if flat > limit then
++		s.flagged, s.bad = true, s.bad + 1
++		if s.bad >= 2 then correct(player, s, "moved " .. math.floor(flat) .. " studs") end
++		return
++	end
++	-- hovering: high above anything solid and not falling
++	if not hum.SeatPart and hrp.Position.Y > 10 then
++		local params = RaycastParams.new()
++		params.FilterType = Enum.RaycastFilterType.Exclude
++		params.FilterDescendantsInstances = { char }
++		if not workspace:Raycast(hrp.Position, Vector3.new(0, -30, 0), params) and move.Y > -1 then
++			s.air = s.air + dt
++			s.flagged = true
++			if s.air > 4 then correct(player, s, "hovering") end
++			return
++		end
++	end
++	s.good, s.at, s.flagged, s.bad, s.air = hrp.CFrame, now, false, 0, 0
++end
++
++function Guard.start()
++	Players.PlayerAdded:Connect(function(p) p.CharacterAdded:Connect(function() Guard.allow(p, 5) end) end)
++	for _, p in ipairs(Players:GetPlayers()) do p.CharacterAdded:Connect(function() Guard.allow(p, 5) end) end
++	Players.PlayerRemoving:Connect(function(p) track[p] = nil end)
++	task.spawn(function()
++		while true do
++			local dt = task.wait(0.5)
++			for _, p in ipairs(Players:GetPlayers()) do Guard.check(p, dt) end
++		end
++	end)
++end
++return Guard
+diff -ruN MrOtaku.before/src/server/Services/NPCs.lua MrOtaku/src/server/Services/NPCs.lua
+--- MrOtaku.before/src/server/Services/NPCs.lua	2026-12-23 12:57:57.783944339 +0000
++++ MrOtaku/src/server/Services/NPCs.lua	2026-12-23 12:57:57.823523843 +0000
+@@ -18,26 +18,115 @@
+ 	return p
+ end
+ 
+--- spec: name, faction, hp, damage, pos, scale, reward{berries,xp,rep}, onDeath(contributors), static
+-function NPCs.spawn(spec)
+-	local s = spec.scale or 1
+-	local model = Instance.new("Model"); model.Name = spec.name
++-- Roblox default R15 animations. Check they play in Studio.
++local ANIMS = { idle = 507766388, walk = 507777826, attack = 522635514 }
++local templates = {}
++NPCs.behaviours = {} -- name -> function(npc); return true to replace the default think step
++
++function NPCs.register(name, think) NPCs.behaviours[name] = think end
++
++-- Build real R15 rigs once, then clone them. Yields, so run at startup.
++function NPCs.prepare()
++	for faction, color in pairs(colors) do
++		if faction ~= "Beast" then
++			local ok, model = pcall(function()
++				local d = Instance.new("HumanoidDescription")
++				for _, part in ipairs({ "HeadColor", "LeftArmColor", "RightArmColor" }) do d[part] = Color3.fromRGB(230, 185, 150) end
++				for _, part in ipairs({ "TorsoColor", "LeftLegColor", "RightLegColor" }) do d[part] = color end
++				return Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15)
++			end)
++			if ok then templates[faction] = model else warn("[NPCs] rig failed, using blockout: " .. tostring(model)) end
++		end
++	end
++end
++
++local function blockout(spec, s)
++	local model = Instance.new("Model")
+ 	local color = colors[spec.faction]
+ 	local root = limb(model, "HumanoidRootPart", Vector3.new(2, 2, 1) * s, spec.pos + Vector3.new(0, 3 * s, 0), color)
+ 	local head = limb(model, "Head", Vector3.new(1.4, 1.4, 1.4) * s, root.Position + Vector3.new(0, 1.7 * s, 0), Color3.fromRGB(230, 185, 150))
+ 	local weld = Instance.new("WeldConstraint"); weld.Part0, weld.Part1, weld.Parent = root, head, root
+ 	local hum = Instance.new("Humanoid")
+-	hum.RequiresNeck, hum.HipHeight, hum.WalkSpeed = false, 2 * s, 14
+-	hum.MaxHealth, hum.Health, hum.Parent = spec.hp, spec.hp, model
++	hum.RequiresNeck, hum.HipHeight, hum.Parent = false, 2 * s, model
+ 	model.PrimaryPart = root
++	return model
++end
++
++local function play(npc, name)
++	local track = npc.tracks[name]
++	if track == nil then
++		local ok, loaded = pcall(function()
++			local animator = npc.hum:FindFirstChildOfClass("Animator") or Instance.new("Animator", npc.hum)
++			local a = Instance.new("Animation"); a.AnimationId = "rbxassetid://" .. ANIMS[name]
++			return animator:LoadAnimation(a)
++		end)
++		track = ok and loaded or false
++		npc.tracks[name] = track
++	end
++	return track
++end
++
++local function loop(npc, name)
++	if npc.pose == name then return end
++	local old = npc.pose and npc.tracks[npc.pose]
++	if old then old:Stop() end
++	npc.pose = name
++	local track = play(npc, name)
++	if track then track.Looped = true; track:Play() end
++end
++
++-- spec: name, faction, hp, damage, pos, scale, reward, onDeath, static, blockout, behaviour
++function NPCs.spawn(spec)
++	local s = spec.scale or 1
++	local template = not spec.blockout and templates[spec.faction]
++	local model
++	if template then
++		model = template:Clone()
++		if s ~= 1 then model:ScaleTo(s) end
++		model:PivotTo(CFrame.new(spec.pos + Vector3.new(0, 3.5 * s, 0)))
++	else
++		model = blockout(spec, s)
++	end
++	model.Name = spec.name
++	local hum, root = model:FindFirstChildOfClass("Humanoid"), model:FindFirstChild("HumanoidRootPart")
++	hum.WalkSpeed, hum.BreakJointsOnDeath = 14, true
++	hum.MaxHealth, hum.Health, hum.DisplayName = spec.hp, spec.hp, spec.name
+ 	root.Anchored = spec.static or false
+ 	model.Parent = folder
+ 	if not root.Anchored then root:SetNetworkOwner(nil) end
+-	local npc = { model = model, hum = hum, root = root, spec = spec, home = spec.pos, hits = {}, next = 0 }
++	local npc = { model = model, hum = hum, root = root, spec = spec, home = spec.pos, hits = {}, next = 0, tracks = {}, rigged = template ~= nil and template ~= false }
+ 	NPCs.alive[model] = npc
+ 	return npc
+ end
+ 
++-- Walk straight when the way is clear, otherwise follow a computed path.
++local function moveTo(npc, goal)
++	if npc.path and os.clock() < npc.path.expires then
++		local point = npc.path.points[npc.path.i]
++		if point then
++			if (point.Position - npc.root.Position).Magnitude < 5 then npc.path.i = npc.path.i + 1 end
++			npc.hum:MoveTo(point.Position)
++			return
++		end
++	end
++	local params = RaycastParams.new()
++	params.FilterType = Enum.RaycastFilterType.Exclude
++	params.FilterDescendantsInstances = { folder }
++	local hit = workspace:Raycast(npc.root.Position, goal - npc.root.Position, params)
++	if hit and not hit.Instance.Parent:FindFirstChildOfClass("Humanoid") and not npc.pathing then
++		npc.pathing = true
++		task.spawn(function()
++			pcall(function()
++				local path = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentHeight = 5 })
++				path:ComputeAsync(npc.root.Position, goal)
++				if path.Status == Enum.PathStatus.Success then npc.path = { points = path:GetWaypoints(), i = 2, expires = os.clock() + 4 } end
++			end)
++			npc.pathing = false
++		end)
++	end
++	npc.hum:MoveTo(goal)
++end
++
+ function NPCs.remove(npc)
+ 	if npc then NPCs.alive[npc.model] = nil; npc.model:Destroy() end
+ end
+@@ -72,24 +161,35 @@
+ 	return best, bestDist
+ end
+ 
++function NPCs.think(npc, World, now)
++	local s = npc.spec.scale or 1
++	local hum, dist = nearestTarget(npc, 60 * s)
++	local leashed = (npc.root.Position - npc.home).Magnitude > 140
++	if hum and not leashed then
++		if dist > 6 * s then
++			if not npc.spec.static then moveTo(npc, hum.Parent.HumanoidRootPart.Position); if npc.rigged then loop(npc, "walk") end end
++		elseif now > npc.next and not World.inSafeZone(npc.root.Position) then
++			npc.next = now + 1.2
++			if npc.rigged then local t = play(npc, "attack"); if t then t:Play() end end
++			NPCs.hurtPlayer(hum, npc.spec.damage)
++		end
++	elseif not npc.spec.static and (npc.root.Position - npc.home).Magnitude > 12 then
++		moveTo(npc, npc.home)
++		if npc.rigged then loop(npc, "walk") end
++	elseif npc.rigged then
++		loop(npc, "idle")
++	end
++end
++
+ function NPCs.start(World)
++	NPCs.prepare()
+ 	task.spawn(function()
+ 		while true do
+ 			task.wait(0.35)
+ 			local now = os.clock()
+ 			for _, npc in pairs(NPCs.alive) do
+-				local hum, dist = nearestTarget(npc, 60 * (npc.spec.scale or 1))
+-				if hum then
+-					local reach = 6 * (npc.spec.scale or 1)
+-					if dist > reach then
+-						if not npc.spec.static then npc.hum:MoveTo(hum.Parent.HumanoidRootPart.Position) end
+-					elseif now > npc.next and not World.inSafeZone(npc.root.Position) then
+-						npc.next = now + 1.2
+-						NPCs.hurtPlayer(hum, npc.spec.damage)
+-					end
+-				elseif not npc.spec.static and (npc.root.Position - npc.home).Magnitude > 20 then
+-					npc.hum:MoveTo(npc.home)
+-				end
++				local custom = NPCs.behaviours[npc.spec.behaviour or ""]
++				if not (custom and custom(npc)) then NPCs.think(npc, World, now) end
+ 			end
+ 		end
+ 	end)
+diff -ruN MrOtaku.before/src/server/Services/Ships.lua MrOtaku/src/server/Services/Ships.lua
+--- MrOtaku.before/src/server/Services/Ships.lua	2026-12-23 12:57:57.783959375 +0000
++++ MrOtaku/src/server/Services/Ships.lua	2026-12-23 12:59:02.224823219 +0000
+@@ -4,13 +4,22 @@
+ local Config = require(RS.Shared.Config)
+ local Data = require(script.Parent.Data)
+ local Core = require(script.Parent.Core)
++local Guard = require(script.Parent.Guard)
+ local World = require(script.Parent.World)
+ local Combat = require(script.Parent.Combat)
+ local NPCs = require(script.Parent.NPCs)
+ 
+-local Ships = { active = {}, sunkUntil = {}, speedFactor = 1 }
++local Ships = { active = {}, speedFactor = 1 }
++local REPAIR_PER_SECOND = 1 / 300 -- docked ships fully repair in 5 minutes
+ local folder = Instance.new("Folder"); folder.Name = "Ships"; folder.Parent = workspace
+ 
++local function mayBoard(player, ship)
++	if not ship.owner then return false end
++	if ship.owner == player then return true end
++	local d, o = Data.get(player), Data.get(ship.owner)
++	return d ~= nil and o ~= nil and d.crewId ~= "" and d.crewId == o.crewId
++end
++
+ local function build(spec, cf, name, color)
+ 	local m = Instance.new("Model"); m.Name = name
+ 	local L = spec.size
+@@ -36,29 +45,68 @@
+ 	local model, helm = build(spec, cf, name, color)
+ 	local bonus = 1 + upgrade * 0.1
+ 	local ship = { model = model, helm = helm, owner = owner, faction = faction, spec = spec,
+-		hull = spec.hull * bonus, cannon = spec.cannon * bonus, speed = spec.speed * (1 + upgrade * 0.03), next = 0 }
++		hull = spec.hull * bonus, maxHull = spec.hull * bonus, cannon = spec.cannon * bonus, speed = spec.speed * (1 + upgrade * 0.03), next = 0 }
+ 	Ships.active[model] = ship
++	for _, seat in ipairs(model:GetChildren()) do
++		if seat:IsA("Seat") or seat:IsA("VehicleSeat") then
++			seat:GetPropertyChangedSignal("Occupant"):Connect(function()
++				local hum = seat.Occupant
++				local player = hum and Players:GetPlayerFromCharacter(hum.Parent)
++				if player and not mayBoard(player, ship) then
++					local weld = seat:FindFirstChild("SeatWeld")
++					if weld then weld:Destroy() end
++					hum.Sit = false
++				elseif player then
++					Guard.allow(player, 2)
++				end
++			end)
++		end
++	end
+ 	return ship
+ end
+ 
++local function record(ship)
++	local data = ship.owner and Data.get(ship.owner)
++	return data and data.ships[ship.index]
++end
++
+ function Ships.sink(ship)
+ 	Ships.active[ship.model] = nil
+-	if ship.owner then
+-		Ships.sunkUntil[ship.owner] = os.clock() + 60
++	local owned = record(ship)
++	if owned then
++		owned.sunkUntil, owned.damage, owned.dockedAt = os.time() + 60, 0, nil
+ 		Core.notify(ship.owner, "Your ship was sunk. Repairs take 60 seconds.")
+ 	end
+ 	ship.model:Destroy()
+ 	if ship.onSunk then ship.onSunk(ship) end
+ end
+ 
++-- Hull damage is kept on the owned ship, so relaunching or rejoining cannot heal it.
++local function stow(ship)
++	local owned = record(ship)
++	if owned then owned.damage, owned.dockedAt = math.clamp(1 - ship.hull / ship.maxHull, 0, 1), os.time() end
++	Ships.active[ship.model] = nil
++	ship.model:Destroy()
++end
++
+ local function dock(player)
+ 	for _, ship in pairs(Ships.active) do
+-		if ship.owner == player then Ships.active[ship.model] = nil; ship.model:Destroy() end
++		if ship.owner == player then stow(ship) end
+ 	end
+ end
+ 
++local function underFire(player)
++	for _, ship in pairs(Ships.active) do
++		if ship.owner == player and os.clock() - (ship.hitAt or -100) < 15 then return true end
++	end
++	return false
++end
++
+ local function hostileShip(player, data, ship)
+-	if ship.owner then return Combat.canHarm(player, ship.owner) end
++	if ship.owner then
++		local me = Combat.rootOf(player)
++		return me ~= nil and Combat.hostile(player, ship.owner, me.Position, ship.model:GetPivot().Position)
++	end
+ 	return ship.faction ~= data.faction
+ end
+ 
+@@ -68,6 +116,7 @@
+ 		CanCollide = false, Color = Color3.fromRGB(255, 150, 40), Material = Enum.Material.Neon })
+ 	game:GetService("Debris"):AddItem(ball, 0.3)
+ 	target.hull = target.hull - damage
++	target.hitAt = os.clock()
+ 	if attacker and target.onHit then target.onHit(attacker, damage) end
+ 	if target.hull <= 0 then
+ 		if attacker and Ships.onSink then Ships.onSink(attacker, target) end
+@@ -79,7 +128,11 @@
+ 	local owned = data.ships[index]
+ 	local hrp = Combat.rootOf(player)
+ 	if not owned or not hrp then return end
+-	if (Ships.sunkUntil[player] or 0) > os.clock() then Core.notify(player, "Still repairing."); return end
++	if (owned.sunkUntil or 0) > os.time() then Core.notify(player, "Still repairing."); return end
++	if underFire(player) or Guard.flagged(player) then Core.notify(player, "You cannot launch or swap ships right now."); return end
++	if not World.navigable(hrp.Position, 0) or hrp.Position.Y > 30 or hrp.Position.Y < -6 then
++		Core.notify(player, "Launch from the shore or the surface."); return
++	end
+ 	local spec = Config.Ships[owned.class]
+ 	local look = hrp.CFrame.LookVector * Vector3.new(1, 0, 1)
+ 	if look.Magnitude < 0.1 then return end
+@@ -90,9 +143,15 @@
+ 			Core.notify(player, "Face open water to launch."); return
+ 		end
+ 	end
++	if not World.navigable(pos, spec.size / 2) then Core.notify(player, "Face open water to launch."); return end
+ 	dock(player)
+ 	data.activeShip = index
+ 	local ship = Ships.create(player, spec, owned.upgrade, CFrame.lookAt(pos, pos + look), data.faction, player.Name .. "'s " .. owned.class)
++	ship.index = index
++	local repaired = owned.dockedAt and (os.time() - owned.dockedAt) * REPAIR_PER_SECOND or 0
++	owned.damage, owned.dockedAt = math.max(0, (owned.damage or 0) - repaired), nil
++	ship.hull = math.max(1, ship.maxHull * (1 - owned.damage))
++	Guard.allow(player, 3)
+ 	task.wait()
+ 	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+ 	if hum and ship.model.Parent then ship.helm:Sit(hum) end
+@@ -102,11 +161,10 @@
+ 	local hrp, hum = Combat.rootOf(player)
+ 	if not hrp then return end
+ 	for model, ship in pairs(Ships.active) do
+-		local o = ship.owner and Data.get(ship.owner)
+-		if o and (ship.owner == player or (data.crewId ~= "" and o.crewId == data.crewId))
++		if mayBoard(player, ship)
+ 			and (model:GetPivot().Position - hrp.Position).Magnitude < ship.spec.size + 20 then
+ 			for _, seat in ipairs(model:GetChildren()) do
+-				if (seat:IsA("Seat") or seat:IsA("VehicleSeat")) and not seat.Occupant then seat:Sit(hum); return end
++				if (seat:IsA("Seat") or seat:IsA("VehicleSeat")) and not seat.Occupant then Guard.allow(player, 3); seat:Sit(hum); return end
+ 			end
+ 		end
+ 	end
+@@ -117,7 +175,7 @@
+ 	local _, hum = Combat.rootOf(player)
+ 	local seat = hum and hum.SeatPart
+ 	local mine = seat and Ships.active[seat.Parent]
+-	if not mine or not (dir.Magnitude > 0.1 and dir.Magnitude < 10) then return end
++	if not mine or not mayBoard(player, mine) or Guard.flagged(player) or not (dir.Magnitude > 0.1 and dir.Magnitude < 10) then return end
+ 	local from = mine.model:GetPivot().Position
+ 	local best, bestDist = nil, 260
+ 	for model, ship in pairs(Ships.active) do
+@@ -142,6 +200,11 @@
+ 	end
+ end)
+ 
++Core.action("dock", {}, 3, function(player)
++	if underFire(player) then Core.notify(player, "Cannot dock while under fire."); return end
++	dock(player)
++end)
++
+ Core.action("buyShip", { "string" }, 1, function(player, data, class)
+ 	local spec = Config.Ships[class]
+ 	if not spec or spec.price <= 0 then return end
+@@ -155,23 +218,52 @@
+ end)
+ 
+ function Ships.start()
+-	Players.PlayerRemoving:Connect(function(p) dock(p); Ships.sunkUntil[p] = nil end)
++	Players.PlayerRemoving:Connect(dock)
++	Data.beforeSave[#Data.beforeSave + 1] = function(player)
++		for _, ship in pairs(Ships.active) do
++			local owned = ship.owner == player and record(ship)
++			if owned then owned.damage = math.clamp(1 - ship.hull / ship.maxHull, 0, 1) end
++		end
++	end
+ 	RunService.Heartbeat:Connect(function(dt)
++		dt = math.min(dt, 0.1)
+ 		for model, ship in pairs(Ships.active) do
+ 			local throttle, steer = ship.helm.ThrottleFloat, ship.helm.SteerFloat
+ 			if not ship.helm.Occupant then throttle, steer = 0, 0 end
+ 			if ship.ai then throttle, steer = 0.3, 0.4 end
+-			if throttle ~= 0 or steer ~= 0 then
+-				local cf = model:GetPivot() * CFrame.Angles(0, -steer * dt * 0.9, 0)
+-				local nextPos = cf.Position + cf.LookVector * throttle * ship.speed * Ships.speedFactor * dt
+-				local nose = nextPos + cf.LookVector * (throttle >= 0 and 1 or -1) * ship.spec.size / 2
+-				local blocked = false
+-				for _, poi in ipairs(World.pois) do
+-					if poi.kind ~= "underwater" and poi.kind ~= "wreck" and (poi.pos - Vector3.new(nose.X, 0, nose.Z)).Magnitude < poi.radius then blocked = true; break end
++			-- momentum: ease towards the requested speed
++			local target = math.clamp(throttle, -0.4, 1) * ship.speed * Ships.speedFactor
++			ship.velocity = (ship.velocity or 0) + (target - (ship.velocity or 0)) * math.min(1, dt * 1.5)
++			if math.abs(ship.velocity) > 0.5 or steer ~= 0 then
++				local cf = model:GetPivot() * CFrame.Angles(0, -math.clamp(steer, -1, 1) * dt * 0.9, 0)
++				local nextPos = cf.Position + cf.LookVector * ship.velocity * dt
++				if Ships.clear(ship, nextPos, cf.LookVector) then
++					model:PivotTo(cf.Rotation + nextPos)
++				else
++					ship.velocity = 0
+ 				end
+-				if not blocked then model:PivotTo(cf.Rotation + nextPos) else model:PivotTo(cf) end
+ 			end
+ 		end
+ 	end)
+ end
++
++-- Checks bow, middle and stern against land, the edge of the sea and other hulls.
++function Ships.clear(ship, pos, look)
++	local half = ship.spec.size / 2
++	for _, offset in ipairs({ half, 0, -half }) do
++		local point = pos + look * offset
++		if not World.navigable(point, 0) then return false end
++		for _, poi in ipairs(World.pois) do
++			if poi.kind ~= "underwater" and poi.kind ~= "wreck" and (poi.pos - Vector3.new(point.X, 0, point.Z)).Magnitude < poi.radius then return false end
++		end
++	end
++	local here = ship.model:GetPivot().Position
++	for model, other in pairs(Ships.active) do
++		local there = model:GetPivot().Position
++		local gap = (half + other.spec.size / 2) * 0.7
++		-- block only moves that bring overlapping ships closer, so they can always back apart
++		if other ~= ship and (there - pos).Magnitude < gap and (there - pos).Magnitude < (there - here).Magnitude then return false end
++	end
++	return true
++end
+ return Ships
+diff -ruN MrOtaku.before/src/server/Services/Social.lua MrOtaku/src/server/Services/Social.lua
+--- MrOtaku.before/src/server/Services/Social.lua	2026-12-23 12:57:57.783967451 +0000
++++ MrOtaku/src/server/Services/Social.lua	2026-12-23 12:57:57.810268962 +0000
+@@ -7,6 +7,7 @@
+ local Config = require(RS.Shared.Config)
+ local Data = require(script.Parent.Data)
+ local Core = require(script.Parent.Core)
++local Guard = require(script.Parent.Guard)
+ local Combat = require(script.Parent.Combat)
+ local World = require(script.Parent.World)
+ 
+@@ -67,9 +68,11 @@
+ 	if not name then Core.notify(player, "That name was not allowed."); return end
+ 	local id, uid = game:GetService("HttpService"):GenerateGUID(false), tostring(player.UserId)
+ 	local crew = { id = id, name = name, faction = data.faction, leader = uid, members = { [uid] = true }, xp = 0 }
++	if not Core.spend(player, data, 1000) then return end -- pay first, refund on failure
+ 	if pcall(function() crewStore:SetAsync(id, crew) end) then
+-		Core.spend(player, data, 1000)
+ 		Social.crews[id], data.crewId = crew, id
++	else
++		Core.addBerries(data, 1000)
+ 	end
+ end)
+ 
+@@ -224,7 +227,7 @@
+ 					local crews, count, who = {}, 0, nil
+ 					for _, p in ipairs(Players:GetPlayers()) do
+ 						local d, hrp = Data.get(p), Combat.rootOf(p)
+-						if d and hrp and d.crewId ~= "" and (hrp.Position - poi.flag).Magnitude < 30 then
++						if d and hrp and not Guard.flagged(p) and d.crewId ~= "" and (hrp.Position - poi.flag).Magnitude < 30 then
+ 							if not crews[d.crewId] then crews[d.crewId], count = true, count + 1 end
+ 							who = d
+ 						end
+@@ -290,6 +293,7 @@
+ 				editCrew(id, function(c) c.xp = (c.xp or 0) + xp; return c end)
+ 			end
+ 			if ticks % 4 == 0 then
++				pcall(function() Social.territory = globalStore:GetAsync("territory") or Social.territory end)
+ 				for id in pairs(Social.crews) do loadCrew(id) end
+ 			end
+ 			if ticks % 20 == 0 then -- territory income every 10 minutes
+diff -ruN MrOtaku.before/src/server/Services/World.lua MrOtaku/src/server/Services/World.lua
+--- MrOtaku.before/src/server/Services/World.lua	2026-12-23 12:57:57.783935233 +0000
++++ MrOtaku/src/server/Services/World.lua	2026-12-23 12:57:57.812060400 +0000
+@@ -180,6 +180,12 @@
+ 	spawnPoint.Transparency = 0.5
+ end
+ 
++function World.navigable(pos, margin)
++	local W, D, m = Config.SeaWidth * #Config.Seas, Config.SeaDepth / 2, margin or 0
++	if pos.X >= m and pos.X <= W - m and pos.Z >= -D + m and pos.Z <= D - m then return true end
++	return pos.X >= 500 + m and pos.X <= 2500 - m and pos.Z >= -D - 1000 + m and pos.Z <= -D + m
++end
++
+ function World.inSafeZone(pos)
+ 	for _, z in ipairs(World.safe) do
+ 		if (Vector3.new(pos.X, 0, pos.Z) - z.pos).Magnitude < z.radius then return true end
+diff -ruN MrOtaku.before/tests/run.py MrOtaku/tests/run.py
+--- MrOtaku.before/tests/run.py	2026-12-23 12:57:57.784045271 +0000
++++ MrOtaku/tests/run.py	2026-12-23 12:59:02.238195691 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """Offline checks: syntax of every file, calendar/title rules, module references.
+-Needs a Lua 5.3/5.4 shared library. Does NOT emulate Roblox."""
++Needs a Lua 5.3/5.4 shared library. The simulation (tests/sim.lua) is a rough fake of Roblox, not the real engine."""
+ import ctypes, ctypes.util, glob, os, re, sys
+ os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+ lib = ctypes.CDLL(ctypes.util.find_library("lua5.4") or "liblua5.4.so.0")
+@@ -84,4 +84,7 @@
+ handled = set(re.findall(r'(?:Core\.action|^action)\("(\w+)"', server, re.M))
+ print("client actions without handler:", sorted(sent - handled) or "none")
+ fail += len(sent - handled)
++sys.stdout.flush()
++err = lua('if dofile("tests/scenario.lua") > 0 then io.flush() error("simulation failed") end io.flush()')
++if err: print(err); fail += 1
+ sys.exit(1 if fail else 0)
+diff -ruN MrOtaku.before/tests/scenario.lua MrOtaku/tests/scenario.lua
+--- MrOtaku.before/tests/scenario.lua	1970-01-01 00:00:00.000000000 +0000
++++ MrOtaku/tests/scenario.lua	2026-12-23 12:59:22.898504751 +0000
+@@ -0,0 +1,137 @@
++local S = dofile("tests/sim.lua")
++local root = S.env(S.server)
++local function mod(n) return root.require(S.services[n]) end
++local Config = root.require(S.shared.Config)
++Config.AdminUserIds = { 1 }
++Config.FillTerrainWater = true
++local passed = 0
++local function check(cond, what) if cond then passed = passed + 1 else S.errors[#S.errors+1] = "CHECK FAILED: " .. what end end
++
++local main = S.new("Script", S.server)
++S.exec("src/server/Main.server.lua", main)
++S.run(5)
++local a = S.addPlayer(1, "Otaku"); local b = S.addPlayer(2, "Bea"); S.run(10)
++local Data, World, Ships, Events, Combat, Guard, NPCs = mod"Data", mod"World", mod"Ships", mod"Events", mod"Combat", mod"Guard", mod"NPCs"
++local da, db = Data.get(a), Data.get(b)
++check(da and db, "profiles load")
++local remote = S.svc("ReplicatedStorage").Remotes.Action
++local function act(p, ...) S.run(12); remote.OnServerEvent:Fire(p, ...) end
++local function hrp(p) return p.Character.HumanoidRootPart end
++
++check(next(Events.active) ~= nil, "23 Dec grand week is live")
++da.berries = 5e6
++act(a, "buyShip", "Sloop"); check(#da.ships == 2, "buy ship")
++act(a, "upgradeShip", 2); check(da.ships[2].upgrade == 1, "upgrade ship")
++act(a, "buySword", "Cutlass"); act(a, "buyPower", "Gloamstep"); act(a, "buyTonic"); act(a, "useTonic")
++for _, n in ipairs({ "attack", "power", "ward", "sense", "rebirth", "boardShip", "refresh", "blackMarket", "leaveCrew", "defect", "useContract" }) do act(a, n) end
++act(a, "quest", "hunt"); act(a, "allocate", "strength"); act(a, "setting", true); act(a, "sell", "AncientCoin")
++act(a, "createCrew", "Night Tide"); check(da.crewId ~= "", "create crew")
++act(a, "inviteCrew", 2); act(b, "respond", true); check(db.crewId == da.crewId, "join crew")
++act(a, "leaveCrew"); act(a, "duel", 2); act(b, "respond", true); act(a, "ally", 2); act(b, "respond", true); act(a, "breakAlly", 2)
++da.inventory.SeaPearl = 1; db.berries = 5000
++act(a, "trade", 2, "SeaPearl", 1, 100); act(b, "respond", true); check(db.inventory.SeaPearl == 1 and db.berries >= 4900, "trade")
++act(a, "spawnShip", 0.5); act(a, "cannon", S.vec(0, 0, 0))
++
++act(a, "adminStop", "WrathOfTheOcean"); S.run(10)
++-- ships: launch towards open water, stranger ejection, damage survives docking
++local function shore(p) Guard.allow(p, 3); hrp(p).CFrame = S.cf(S.vec(350, 9, -200), 0) end
++shore(a); act(a, "spawnShip", 2)
++local ship; for _, s in pairs(Ships.active) do if s.owner == a then ship = s end end
++check(ship ~= nil, "ship launches")
++if ship then
++  S.run(2)
++  local seat; for _, c in ipairs(ship.model:GetChildren()) do if c.ClassName == "Seat" then seat = c break end end
++  local hum = b.Character:FindFirstChildOfClass("Humanoid")
++  Guard.allow(b, 3); seat:Sit(hum); S.run(1); check(rawget(hum, "__p").Sit == false, "stranger is ejected")
++  seat.Occupant, hum.SeatPart = nil, nil
++  local z = ship.model:GetPivot().Position.Z
++  ship.helm.ThrottleFloat = 1; S.run(3, 0.1); ship.helm.ThrottleFloat = 0
++  check(ship.model:GetPivot().Position.Z < z - 20, "ship moves")
++  ship.hull = ship.maxHull / 2; S.run(20)
++  act(a, "dock"); check(da.ships[2].damage and da.ships[2].damage > 0.4, "damage stored on dock")
++end
++
++-- movement guard
++S.run(20); shore(a); S.run(5)
++local before = hrp(a).Position
++hrp(a).CFrame = S.cf(S.vec(9000, 9, 0)); S.run(1.5)
++check((hrp(a).Position - before).Magnitude < 5, "teleport is reverted")
++
++-- NPC combat
++local npc = NPCs.spawn({ name = "Dummy", faction = "Marine", hp = 10, damage = 1, pos = hrp(a).Position, static = true, reward = { berries = 5, xp = 1, rep = 1 } })
++npc.root.CFrame = S.cf(hrp(a).Position + hrp(a).CFrame.LookVector * 3)
++act(a, "equipSword", "Fists"); da.sword = "Fists"; shore(a); npc.root.CFrame = S.cf(S.vec(350, 9, -204))
++remote.OnServerEvent:Fire(a, "attack"); check(npc.hum.Health < 10, "melee damages NPC")
++
++-- every event: start, contribute, stop, rewarded exactly once
++for _, kind in ipairs({ "MarineInvasion", "PirateWars", "GrandBountyHunt", "LostCivilization", "WrathOfTheOcean" }) do
++  shore(a); act(a, "spawnShip", 1)
++  act(a, "adminStart", kind, 30); S.run(20)
++  local ev; for _, e in pairs(Events.active) do if e.kind == kind then ev = e end end
++  check(ev ~= nil, "start " .. kind)
++  if ev then
++    local n = 0; for _, e in pairs(Events.active) do if e.kind == kind then n = n + 1 end end
++    check(n == 1, "no duplicate " .. kind)
++    if kind == "MarineInvasion" then act(a, "joinInvasion", "Pirate") end
++    Events.contribute(a, ev, 100)
++    act(a, "adminStop", kind); S.run(45)
++    check(da.claimed[ev.id] and not da.contrib[ev.id], "reward claimed for " .. kind)
++    local money = da.berries; Events.settle(a, da); check(da.berries == money, "no double reward " .. kind)
++  end
++end
++act(b, "adminStart", "PirateWars", 30); S.run(10)
++for _, e in pairs(Events.active) do check(e.id:sub(1, 6) ~= "admin:", "non-admin cannot start events") end
++
++-- weekend schedule, then restart recovery through a rejoin
++S.setNow(os.time{year=2027,month=1,day=2,hour=10}); S.run(30)
++local inv; for _, e in pairs(Events.active) do if e.kind == "MarineInvasion" then inv = e end end
++check(inv ~= nil, "weekend invasion starts")
++if inv then
++  Events.contribute(a, inv, 80); S.removePlayer(a); S.run(5)
++  S.setNow(os.time{year=2027,month=1,day=4,hour=10}); S.run(20)
++  a = S.addPlayer(1, "Otaku"); S.run(30); da = Data.get(a)
++  check(da and da.claimed[inv.id], "offline participant rewarded on return")
++  check(da and #da.ships == 2, "progress preserved across rejoin")
++end
++
++-- annual titles from seeded 2027 rankings
++for _, c in ipairs(Config.PirateCategories) do S.DB[Config.DataPrefix .. "R2027_Pirate_" .. c] = { ["2"] = Config.PirateMinimums[c] + 1 } end
++S.setNow(os.time{year=2028,month=1,day=1,hour=3}); S.run(700)
++local hist = S.DB[Config.DataPrefix .. "Global"].history
++check(hist and hist["2027"] and hist["2027"].pirateKing and hist["2027"].pirateKing.id == "2", "Pirate King crowned")
++check(Data.get(b).titles["Pirate King 2027"] ~= nil, "winner receives title")
++
++-- client: run it and render every tab
++local state; for _, m in ipairs(S.inbox) do if m.remote == "State" and m.p == a then state = m.args[1] end end
++local players = S.svc("Players")
++players.LocalPlayer = a
++S.new("PlayerGui", a).Name = "PlayerGui"
++local client = S.new("LocalScript"); S.exec("src/client/Main.client.lua", client); S.run(3)
++local remotes = S.svc("ReplicatedStorage").Remotes
++state.isAdmin = true
++state.offer = { kind = "duel", from = "Bea", detail = "" }
++remotes.State.OnClientEvent:Fire(state)
++local gui = a.PlayerGui.MrOtakuUI
++local menu, tabs, window
++for _, c in ipairs(gui:GetChildren()) do
++  if c.ClassName == "TextButton" then menu = c end
++  if c.ClassName == "Frame" and c.Visible == false then window = c end
++end
++if not (menu and window) then for _, e in ipairs(S.errors) do io.write(e:sub(1,600), "\n") end io.flush() end
++menu.Activated:Fire()
++for _, c in ipairs(window:GetChildren()) do
++  if c.ClassName == "ScrollingFrame" then for _, t in ipairs(c:GetChildren()) do if t.ClassName == "TextButton" then t.Activated:Fire(); tabs = (tabs or 0) + 1 end end end
++end
++check(tabs == 13, "all tabs render")
++remotes.Notify.OnClientEvent:Fire("hello"); S.run(10)
++
++local seen = {}
++for _, e in ipairs(S.errors) do
++  -- Guard's own log lines are expected
++  if not e:find("[Guard]", 1, true) and not e:find("rejected", 1, true) and not seen[e:sub(1, 300)] then
++    seen[e:sub(1, 300)] = true; io.write(e:sub(1, 700), "\n\n")
++  end
++end
++local n = 0; for _ in pairs(seen) do n = n + 1 end
++io.write(string.format("simulation: %d checks passed, %d problems\n", passed, n))
++return n
+diff -ruN MrOtaku.before/tests/sim.lua MrOtaku/tests/sim.lua
+--- MrOtaku.before/tests/sim.lua	1970-01-01 00:00:00.000000000 +0000
++++ MrOtaku/tests/sim.lua	2026-12-23 12:59:36.553355696 +0000
+@@ -0,0 +1,278 @@
++-- Minimal fake Roblox. Catches Lua runtime errors and logic faults; it is NOT Roblox (no physics or rendering).
++local NOW, CLOCK = os.time{year=2026,month=12,day=23,hour=12}, 1000
++local realtime, realdate = os.time, os.date
++os.time = function(t) if t then return realtime(t) end return math.floor(NOW) end
++os.clock = function() return CLOCK end
++os.date = function(f, t) return realdate(f, t or math.floor(NOW)) end
++local ERRORS = {}
++local function fail(msg) ERRORS[#ERRORS+1] = tostring(msg) end
++
++local queue = {}
++local function resume(co, ...)
++  local ok, err = coroutine.resume(co, ...)
++  if not ok then fail(debug.traceback(co, err)) end
++end
++local task = {}
++function task.spawn(f, ...) resume(coroutine.create(f), ...) end
++function task.delay(s, f, ...) queue[#queue+1] = { at = CLOCK + s, co = coroutine.create(f), args = {...} } end
++function task.wait(s)
++  s = s or 0.03
++  local co, main = coroutine.running()
++  if main then return s end
++  queue[#queue+1] = { at = CLOCK + s, co = co, args = { s } }
++  return coroutine.yield()
++end
++
++local V = {}
++local function vec(x,y,z) return setmetatable({X=x or 0,Y=y or 0,Z=z or 0,__t="Vector3"}, V) end
++V.__add = function(a,b) return vec(a.X+b.X,a.Y+b.Y,a.Z+b.Z) end
++V.__sub = function(a,b) return vec(a.X-b.X,a.Y-b.Y,a.Z-b.Z) end
++V.__mul = function(a,b)
++  if type(a)=="number" then a,b=b,a end
++  if type(b)=="number" then return vec(a.X*b,a.Y*b,a.Z*b) end
++  return vec(a.X*b.X,a.Y*b.Y,a.Z*b.Z)
++end
++V.__unm = function(a) return a * -1 end
++V.__index = function(v,k)
++  if k=="Magnitude" then return math.sqrt(v.X^2+v.Y^2+v.Z^2) end
++  if k=="Unit" then local m=v.Magnitude; return m>0 and v*(1/m) or vec() end
++  if k=="Dot" then return function(a,b) return a.X*b.X+a.Y*b.Y+a.Z*b.Z end end
++end
++local Vector3 = { new = vec, one = vec(1,1,1), zero = vec() }
++-- CFrame: position plus yaw only
++local C = {}
++local function cf(p, yaw) return setmetatable({Position=p, yaw=yaw or 0, __t="CFrame"}, C) end
++local function rot(v,a) local c,s=math.cos(a),math.sin(a); return vec(v.X*c+v.Z*s, v.Y, -v.X*s+v.Z*c) end
++C.__index = function(c,k)
++  if k=="LookVector" then return rot(vec(0,0,-1), c.yaw) end
++  if k=="Rotation" then return cf(vec(), c.yaw) end
++end
++C.__add = function(a,v) return cf(a.Position+v, a.yaw) end
++C.__mul = function(a,b)
++  if b.__t=="Vector3" then return a.Position + rot(b,a.yaw) end
++  return cf(a.Position + rot(b.Position,a.yaw), a.yaw+b.yaw)
++end
++local CFrame = {
++  new = function(x,y,z) if type(x)=="table" then return cf(x) end return cf(vec(x,y,z)) end,
++  lookAt = function(p,t) local d=t-p; return cf(p, math.atan(-d.X, -d.Z)) end,
++  Angles = function(_,y) return cf(vec(), y) end,
++}
++
++local function signal()
++  local s = { list = {} }
++  function s:Connect(f) self.list[#self.list+1]=f; return { Disconnect=function() end } end
++  function s:Fire(...) for _,f in ipairs(self.list) do task.spawn(f, ...) end end
++  return s
++end
++local SIGNALS = {PlayerAdded=1,PlayerRemoving=1,CharacterAdded=1,OnServerEvent=1,OnClientEvent=1,Triggered=1,Heartbeat=1,Activated=1,InputBegan=1}
++
++local I = {}
++local methods = {}
++local function new(class, parent)
++  local o = setmetatable({ __p = { ClassName=class, Name=class }, __c = {}, __s = {}, __t="Instance" }, I)
++  if class=="Part" or class=="Seat" or class=="VehicleSeat" or class=="SpawnLocation" then
++    o.__p.Position=vec(); o.__p.CFrame=cf(vec()); o.__p.ThrottleFloat=0; o.__p.SteerFloat=0
++  end
++  if class=="TextBox" then o.__p.Text="" end
++  if class=="Humanoid" then o.__p.Health=100; o.__p.MaxHealth=100 end
++  if parent then o.Parent = parent end
++  return o
++end
++I.__index = function(o,k)
++  if methods[k] then return methods[k] end
++  if SIGNALS[k] then o.__s[k]=o.__s[k] or signal(); return o.__s[k] end
++  local v = o.__p[k]
++  if v ~= nil then return v end
++  for _,c in ipairs(o.__c) do if c.__p.Name==k then return c end end
++  return nil
++end
++I.__newindex = function(o,k,v)
++  if k=="Parent" then
++    local old=o.__p.Parent
++    if old then for i,c in ipairs(old.__c) do if c==o then table.remove(old.__c,i) break end end end
++    o.__p.Parent=v
++    if v then v.__c[#v.__c+1]=o end
++    return
++  end
++  if k=="Position" and o.__p.CFrame then o.__p.CFrame = cf(v, o.__p.CFrame.yaw) end
++  if k=="CFrame" then o.__p.Position = v.Position end
++  o.__p[k]=v
++end
++function methods:GetChildren() local t={} for i,c in ipairs(self.__c) do t[i]=c end return t end
++function methods:FindFirstChild(n) for _,c in ipairs(self.__c) do if c.__p.Name==n then return c end end end
++function methods:FindFirstChildOfClass(n) for _,c in ipairs(self.__c) do if c.__p.ClassName==n then return c end end end
++function methods:WaitForChild(n) return self:FindFirstChild(n) or error("missing child "..n) end
++function methods:IsA(n) return self.__p.ClassName==n end
++function methods:Destroy() self.Parent=nil; self:ClearAllChildren() end
++function methods:ClearAllChildren() for _,c in ipairs(self:GetChildren()) do c.Parent=nil end end
++function methods:GetPivot() local p=self.__p.PrimaryPart or self:FindFirstChild("HumanoidRootPart"); return p.CFrame end
++function methods:PivotTo(target)
++  local old=self:GetPivot()
++  for _,c in ipairs(self:GetChildren()) do
++    if c.__p.CFrame then c.CFrame = cf(target.Position + rot(c.__p.Position-old.Position, target.yaw-old.yaw), c.__p.CFrame.yaw+target.yaw-old.yaw) end
++  end
++end
++function methods:ScaleTo() end
++function methods:Clone()
++  local o=new(self.__p.ClassName)
++  for k,v in pairs(self.__p) do if k~="Parent" and k~="PrimaryPart" then o.__p[k]=v end end
++  for _,c in ipairs(self.__c) do local k=c:Clone(); k.Parent=o; if c==self.__p.PrimaryPart then o.__p.PrimaryPart=k end end
++  return o
++end
++function methods:SetNetworkOwner() end
++function methods:MoveTo() end
++function methods:Play() end
++function methods:Stop() end
++function methods:LoadAnimation() return new("AnimationTrack") end
++function methods:TakeDamage(n) self.Health = math.max(0, self.Health-n) end
++function methods:Sit(h)
++  self.__p.Occupant=h; h.__p.SeatPart=self; h.__p.Parent.HumanoidRootPart.CFrame=self.CFrame + vec(0,1,0)
++  if self.__s["Occupant"] then self.__s["Occupant"]:Fire() end
++end
++function methods:GetPropertyChangedSignal(n) self.__s[n]=self.__s[n] or signal(); return self.__s[n] end
++
++local root = new("DataModel")
++local services = {}
++local function svc(name) if not services[name] then services[name]=new(name, root); services[name].Name=name end return services[name] end
++local workspace = svc("Workspace")
++workspace.__p.Terrain = { FillBlock=function() end }
++workspace.__p.CurrentCamera = new("Camera"); workspace.CurrentCamera.ViewportSize={Y=700}; workspace.CurrentCamera.CFrame=cf(vec())
++function methods:Raycast() return nil end
++
++local function copy(t) if type(t)~="table" then return t end local o={} for k,v in pairs(t) do o[k]=copy(v) end return o end
++local DB = {}
++local function store(name)
++  DB[name]=DB[name] or {}
++  local d=DB[name]
++  return {
++    GetAsync=function(_,k) return copy(d[k]) end,
++    SetAsync=function(_,k,v) d[k]=copy(v) end,
++    RemoveAsync=function(_,k) d[k]=nil end,
++    IncrementAsync=function(_,k,n) d[k]=(d[k] or 0)+n; return d[k] end,
++    UpdateAsync=function(_,k,f) local r=f(copy(d[k])); if r~=nil then d[k]=copy(r) end return copy(r) end,
++    GetSortedAsync=function(_,_,n)
++      local rows={} for k,v in pairs(d) do rows[#rows+1]={key=k,value=v} end
++      table.sort(rows,function(a,b) return a.value>b.value end)
++      while #rows>n do rows[#rows]=nil end
++      return { GetCurrentPage=function() return rows end }
++    end,
++  }
++end
++local DSS = svc("DataStoreService")
++DSS.__p.GetDataStore=function(_,n) return store(n) end
++DSS.__p.GetOrderedDataStore=function(_,n) return store(n) end
++local subs={}
++local MS=svc("MessagingService")
++MS.__p.SubscribeAsync=function(_,t,f) subs[t]=f end
++MS.__p.PublishAsync=function(_,t,d) if subs[t] then task.spawn(subs[t],{Data=copy(d)}) end end
++svc("TextService").__p.FilterStringAsync=function(_,s) return { GetNonChatStringForBroadcastAsync=function() return s end } end
++local guid=0
++svc("HttpService").__p.GenerateGUID=function() guid=guid+1; return "guid"..guid end
++svc("Debris").__p.AddItem=function(_,o) o:Destroy() end
++local CAS=svc("ContextActionService"); CAS.__p.BindAction=function() end; CAS.__p.SetTitle=function() end; CAS.__p.SetPosition=function() end
++svc("UserInputService").__p.GetFocusedTextBox=function() return nil end
++
++local Players=svc("Players")
++local list={}
++Players.__p.GetPlayers=function() local t={} for i,p in ipairs(list) do t[i]=p end return t end
++Players.__p.GetPlayerByUserId=function(_,id) for _,p in ipairs(list) do if p.UserId==id then return p end end end
++Players.__p.GetPlayerFromCharacter=function(_,c) for _,p in ipairs(list) do if p.Character==c then return p end end end
++Players.__p.GetNameFromUserIdAsync=function(_,id) return "User"..id end
++Players.__p.CreateHumanoidModelFromDescription=function()
++  local m=new("Model"); local h=new("Part",m); h.Name="HumanoidRootPart"; new("Humanoid",m); m.PrimaryPart=h; return m
++end
++
++local function character(p)
++  local m=new("Model", workspace); m.Name=p.Name
++  local h=new("Part",m); h.Name="HumanoidRootPart"; new("Humanoid",m); m.PrimaryPart=h
++  h.Position=vec(350,9,-130)
++  p.__p.Character=m
++  p.CharacterAdded:Fire(m)
++end
++local inbox={}
++function methods:FireClient(p, ...) inbox[#inbox+1]={p=p, remote=self.Name, args={copy(...)}} end
++function methods:FireAllClients() end
++function methods:FireServer(...) self.OnServerEvent:Fire(svc("Players").LocalPlayer, ...) end
++
++local function addPlayer(id, name)
++  local p=new("Player"); p.__p.UserId=id; p.Name=name; p.Parent=Players
++  p.__p.LoadCharacter=function(self) character(self) end
++  p.__p.Kick=function(self, why) self.__p.kicked=why end
++  list[#list+1]=p
++  Players.PlayerAdded:Fire(p)
++  if Players.CharacterAutoLoads and not p.Character then character(p) end
++  return p
++end
++local function removePlayer(p)
++  Players.PlayerRemoving:Fire(p)
++  for i,q in ipairs(list) do if q==p then table.remove(list,i) break end end
++  p.Parent=nil
++end
++
++local heartbeat=svc("RunService").Heartbeat
++local function run(seconds, step)
++  step=step or 0.5
++  local stop=CLOCK+seconds
++  while CLOCK<stop do
++    CLOCK=CLOCK+step; NOW=NOW+step
++    heartbeat:Fire(step)
++    local due, later = {}, {}
++    for _,e in ipairs(queue) do if e.at<=CLOCK then due[#due+1]=e else later[#later+1]=e end end
++    queue=later
++    for _,e in ipairs(due) do resume(e.co, table.unpack(e.args)) end
++  end
++end
++
++local enum = {}
++enum.__index=function(t,k) local v=setmetatable({}, enum); rawset(t,k,v); return v end
++local Random = { new=function(seed)
++  local s=seed
++  local function n() s=(s*1103515245+12345)%2147483648; return s/2147483648 end
++  return { NextNumber=function(_,a,b) a=a or 0; b=b or 1; return a+(b-a)*n() end,
++           NextInteger=function(_,a,b) return a+math.floor(n()*(b-a+1)) end }
++end }
++local any = function() return {} end
++math.clamp=function(v,a,b) return math.max(a,math.min(b,v)) end
++table.find=function(t,x) for i,v in ipairs(t) do if v==x then return i end end end
++
++local globals = {
++  game=root, workspace=workspace, task=task, Vector3=Vector3, CFrame=CFrame, Enum=setmetatable({},enum), Random=Random,
++  Instance={ new=new }, Color3={ new=any, fromRGB=any, fromHSV=any }, UDim={ new=any }, Vector2={ zero=vec(), new=any },
++  UDim2={ new=any, fromOffset=any, fromScale=any }, RaycastParams={ new=any },
++  typeof=function(v) if type(v)=="table" and v.__t then return v.__t end return type(v) end,
++  warn=function(m) fail("warn: "..tostring(m)) end, print=function() end,
++}
++for _,k in ipairs({"math","string","table","os","pairs","ipairs","next","type","tostring","tonumber","pcall","error","assert","select","setmetatable","getmetatable","coroutine","debug"}) do globals[k]=_G[k] end
++root.__p.GetService=function(_,n) return svc(n) end
++root.__p.BindToClose=function() end
++root.__p.JobId="sim"
++
++local cache={}
++local function env(scriptObj)
++  local e={ script=scriptObj }
++  e.require=function(m)
++    if cache[m]==nil then
++      local f=assert(io.open(m.__p.path)); local src=f:read("a"); f:close()
++      cache[m]=assert(load(src, "@"..m.__p.path, "t", env(m)))()
++    end
++    return cache[m]
++  end
++  return setmetatable(e, { __index=function(_,k)
++    local v=globals[k]
++    if v==nil then error("undefined variable '"..k.."'", 2) end
++    return v end })
++end
++local function mount(dir, parent, names)
++  for _,n in ipairs(names) do local m=new("ModuleScript", parent); m.Name=n; m.__p.path=dir..n..".lua" end
++end
++local shared=new("Folder", svc("ReplicatedStorage")); shared.Name="Shared"
++mount("src/shared/", shared, {"Config","Calendar","Titles"})
++local server=new("Folder", svc("ServerScriptService")); server.Name="Server"
++local services_=new("Folder", server); services_.Name="Services"
++mount("src/server/Services/", services_, {"Data","Core","World","NPCs","Combat","Ships","Social","Activities","Events","Competition","Admin","Guard"})
++
++return {
++  run=run, addPlayer=addPlayer, removePlayer=removePlayer, env=env, new=new, server=server, services=services_, shared=shared,
++  svc=svc, DB=DB, inbox=inbox, errors=ERRORS, vec=vec, cf=cf, setNow=function(t) NOW=t end, now=function() return NOW end,
++  exec=function(path, scriptObj) local f=assert(io.open(path)); local s=f:read("a"); f:close(); task.spawn(assert(load(s,"@"..path,"t",env(scriptObj)))) end,
++}

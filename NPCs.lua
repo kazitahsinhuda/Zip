@@ -18,24 +18,113 @@ local function limb(model, name, size, pos, color)
 	return p
 end
 
--- spec: name, faction, hp, damage, pos, scale, reward{berries,xp,rep}, onDeath(contributors), static
-function NPCs.spawn(spec)
-	local s = spec.scale or 1
-	local model = Instance.new("Model"); model.Name = spec.name
+-- Roblox default R15 animations. Check they play in Studio.
+local ANIMS = { idle = 507766388, walk = 507777826, attack = 522635514 }
+local templates = {}
+NPCs.behaviours = {} -- name -> function(npc); return true to replace the default think step
+
+function NPCs.register(name, think) NPCs.behaviours[name] = think end
+
+-- Build real R15 rigs once, then clone them. Yields, so run at startup.
+function NPCs.prepare()
+	for faction, color in pairs(colors) do
+		if faction ~= "Beast" then
+			local ok, model = pcall(function()
+				local d = Instance.new("HumanoidDescription")
+				for _, part in ipairs({ "HeadColor", "LeftArmColor", "RightArmColor" }) do d[part] = Color3.fromRGB(230, 185, 150) end
+				for _, part in ipairs({ "TorsoColor", "LeftLegColor", "RightLegColor" }) do d[part] = color end
+				return Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15)
+			end)
+			if ok then templates[faction] = model else warn("[NPCs] rig failed, using blockout: " .. tostring(model)) end
+		end
+	end
+end
+
+local function blockout(spec, s)
+	local model = Instance.new("Model")
 	local color = colors[spec.faction]
 	local root = limb(model, "HumanoidRootPart", Vector3.new(2, 2, 1) * s, spec.pos + Vector3.new(0, 3 * s, 0), color)
 	local head = limb(model, "Head", Vector3.new(1.4, 1.4, 1.4) * s, root.Position + Vector3.new(0, 1.7 * s, 0), Color3.fromRGB(230, 185, 150))
 	local weld = Instance.new("WeldConstraint"); weld.Part0, weld.Part1, weld.Parent = root, head, root
 	local hum = Instance.new("Humanoid")
-	hum.RequiresNeck, hum.HipHeight, hum.WalkSpeed = false, 2 * s, 14
-	hum.MaxHealth, hum.Health, hum.Parent = spec.hp, spec.hp, model
+	hum.RequiresNeck, hum.HipHeight, hum.Parent = false, 2 * s, model
 	model.PrimaryPart = root
+	return model
+end
+
+local function play(npc, name)
+	local track = npc.tracks[name]
+	if track == nil then
+		local ok, loaded = pcall(function()
+			local animator = npc.hum:FindFirstChildOfClass("Animator") or Instance.new("Animator", npc.hum)
+			local a = Instance.new("Animation"); a.AnimationId = "rbxassetid://" .. ANIMS[name]
+			return animator:LoadAnimation(a)
+		end)
+		track = ok and loaded or false
+		npc.tracks[name] = track
+	end
+	return track
+end
+
+local function loop(npc, name)
+	if npc.pose == name then return end
+	local old = npc.pose and npc.tracks[npc.pose]
+	if old then old:Stop() end
+	npc.pose = name
+	local track = play(npc, name)
+	if track then track.Looped = true; track:Play() end
+end
+
+-- spec: name, faction, hp, damage, pos, scale, reward, onDeath, static, blockout, behaviour
+function NPCs.spawn(spec)
+	local s = spec.scale or 1
+	local template = not spec.blockout and templates[spec.faction]
+	local model
+	if template then
+		model = template:Clone()
+		if s ~= 1 then model:ScaleTo(s) end
+		model:PivotTo(CFrame.new(spec.pos + Vector3.new(0, 3.5 * s, 0)))
+	else
+		model = blockout(spec, s)
+	end
+	model.Name = spec.name
+	local hum, root = model:FindFirstChildOfClass("Humanoid"), model:FindFirstChild("HumanoidRootPart")
+	hum.WalkSpeed, hum.BreakJointsOnDeath = 14, true
+	hum.MaxHealth, hum.Health, hum.DisplayName = spec.hp, spec.hp, spec.name
 	root.Anchored = spec.static or false
 	model.Parent = folder
 	if not root.Anchored then root:SetNetworkOwner(nil) end
-	local npc = { model = model, hum = hum, root = root, spec = spec, home = spec.pos, hits = {}, next = 0 }
+	local npc = { model = model, hum = hum, root = root, spec = spec, home = spec.pos, hits = {}, next = 0, tracks = {}, rigged = template ~= nil and template ~= false }
 	NPCs.alive[model] = npc
 	return npc
+end
+
+-- Walk straight when the way is clear, otherwise follow a computed path.
+local function moveTo(npc, goal)
+	if npc.path and os.clock() < npc.path.expires then
+		local point = npc.path.points[npc.path.i]
+		if point then
+			if (point.Position - npc.root.Position).Magnitude < 5 then npc.path.i = npc.path.i + 1 end
+			npc.hum:MoveTo(point.Position)
+			return
+		end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { folder }
+	local hit = workspace:Raycast(npc.root.Position, goal - npc.root.Position, params)
+	if hit and not hit.Instance.Parent:FindFirstChildOfClass("Humanoid") and not npc.pathing then
+		npc.pathing = true
+		task.spawn(function()
+			pcall(function()
+				local path = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentHeight = 5 })
+				path:ComputeAsync(npc.root.Position, goal)
+				if path.Status == Enum.PathStatus.Success then npc.path = { points = path:GetWaypoints(), i = 2, expires = os.clock() + 4 } end
+			end)
+			npc.pathing = false
+		end)
+	end
+	npc.hum:MoveTo(goal)
 end
 
 function NPCs.remove(npc)
@@ -72,24 +161,35 @@ local function nearestTarget(npc, range)
 	return best, bestDist
 end
 
+function NPCs.think(npc, World, now)
+	local s = npc.spec.scale or 1
+	local hum, dist = nearestTarget(npc, 60 * s)
+	local leashed = (npc.root.Position - npc.home).Magnitude > 140
+	if hum and not leashed then
+		if dist > 6 * s then
+			if not npc.spec.static then moveTo(npc, hum.Parent.HumanoidRootPart.Position); if npc.rigged then loop(npc, "walk") end end
+		elseif now > npc.next and not World.inSafeZone(npc.root.Position) then
+			npc.next = now + 1.2
+			if npc.rigged then local t = play(npc, "attack"); if t then t:Play() end end
+			NPCs.hurtPlayer(hum, npc.spec.damage)
+		end
+	elseif not npc.spec.static and (npc.root.Position - npc.home).Magnitude > 12 then
+		moveTo(npc, npc.home)
+		if npc.rigged then loop(npc, "walk") end
+	elseif npc.rigged then
+		loop(npc, "idle")
+	end
+end
+
 function NPCs.start(World)
+	NPCs.prepare()
 	task.spawn(function()
 		while true do
 			task.wait(0.35)
 			local now = os.clock()
 			for _, npc in pairs(NPCs.alive) do
-				local hum, dist = nearestTarget(npc, 60 * (npc.spec.scale or 1))
-				if hum then
-					local reach = 6 * (npc.spec.scale or 1)
-					if dist > reach then
-						if not npc.spec.static then npc.hum:MoveTo(hum.Parent.HumanoidRootPart.Position) end
-					elseif now > npc.next and not World.inSafeZone(npc.root.Position) then
-						npc.next = now + 1.2
-						NPCs.hurtPlayer(hum, npc.spec.damage)
-					end
-				elseif not npc.spec.static and (npc.root.Position - npc.home).Magnitude > 20 then
-					npc.hum:MoveTo(npc.home)
-				end
+				local custom = NPCs.behaviours[npc.spec.behaviour or ""]
+				if not (custom and custom(npc)) then NPCs.think(npc, World, now) end
 			end
 		end
 	end)

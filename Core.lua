@@ -17,11 +17,11 @@ function Core.action(name, types, cooldown, fn)
 	Core.actions[name] = { types = types, cooldown = cooldown, fn = fn }
 end
 
-local last = {}
+local last, busy = {}, {}
 actionRemote.OnServerEvent:Connect(function(player, name, ...)
 	if type(name) ~= "string" then return end
 	local a, data = Core.actions[name], Data.get(player)
-	if not a or not data then return end
+	if not a or not data or busy[player] then return end
 	local args = { ... }
 	for i, t in ipairs(a.types) do
 		local v = args[i]
@@ -32,10 +32,14 @@ actionRemote.OnServerEvent:Connect(function(player, name, ...)
 	local mine = last[player] or {}; last[player] = mine
 	if os.clock() - (mine[name] or 0) < a.cooldown then return end
 	mine[name] = os.clock()
-	a.fn(player, data, table.unpack(args, 1, #a.types))
+	-- one action at a time per player, so actions that yield cannot be double-spent
+	if name ~= "attack" then busy[player] = true end
+	local ok, err = pcall(a.fn, player, data, table.unpack(args, 1, #a.types))
+	if name ~= "attack" then busy[player] = nil end
+	if not ok then warn("[Action " .. name .. "] " .. tostring(err)) end
 	if name ~= "attack" then Core.push(player) end
 end)
-Players.PlayerRemoving:Connect(function(p) last[p] = nil end)
+Players.PlayerRemoving:Connect(function(p) last[p], busy[p] = nil, nil end)
 
 function Core.push(player)
 	local data = Data.get(player)
@@ -47,7 +51,10 @@ function Core.push(player)
 		snap[k] = data[k]
 	end
 	snap.rank = Core.rank(data)
-	for _, fn in ipairs(Core.snapshotHooks) do fn(player, data, snap) end
+	for _, fn in ipairs(Core.snapshotHooks) do
+		local ok, err = pcall(fn, player, data, snap)
+		if not ok then warn("[Snapshot] " .. tostring(err)) end
+	end
 	stateRemote:FireClient(player, snap)
 end
 

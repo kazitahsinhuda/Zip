@@ -4,6 +4,7 @@ local RS = game:GetService("ReplicatedStorage")
 local Config = require(RS.Shared.Config)
 local Data = require(script.Parent.Data)
 local Core = require(script.Parent.Core)
+local Guard = require(script.Parent.Guard)
 local World = require(script.Parent.World)
 local Combat = require(script.Parent.Combat)
 local NPCs = require(script.Parent.NPCs)
@@ -51,7 +52,7 @@ local function give(data, item, n) data.inventory[item] = (data.inventory[item] 
 local clueNames = {}
 World.onPrompt = function(player, h)
 	local data, hrp = Data.get(player), Combat.rootOf(player)
-	if not data or not hrp or (hrp.Position - h.pos).Magnitude > 20 then return end
+	if not data or not hrp or Guard.flagged(player) or (hrp.Position - h.pos).Magnitude > 20 then return end
 	if h.kind == "chest" then
 		if (data.cooldowns[h.id] or 0) > os.time() then Core.notify(player, "Already looted. It refills daily."); return end
 		data.cooldowns[h.id] = os.time() + 86400
@@ -184,7 +185,7 @@ Core.snapshotHooks[#Core.snapshotHooks + 1] = function(player, data, snap)
 		local d, o = Data.get(p), Combat.rootOf(p)
 		if d and o and d.faction == "Pirate" and d.bounty > 0 then
 			local line = p.Name .. ": bounty " .. d.bounty
-			if A.finalPeriod and data.faction == "Marine" then line = line .. string.format(" at X %d, Z %d", o.Position.X, o.Position.Z) end
+			if A.finalPeriod and data.faction == "Marine" then line = line .. string.format(" at X %d, Z %d", math.floor(o.Position.X), math.floor(o.Position.Z)) end
 			table.insert(snap.intel, line)
 		end
 	end
@@ -194,7 +195,7 @@ Core.snapshotHooks[#Core.snapshotHooks + 1] = function(player, data, snap)
 			local d = (p.pos - hrp.Position).Magnitude
 			if d < dist and (data.cooldowns["chest_" .. p.id] or 0) <= os.time() and p.kind ~= "fortress" then best, dist = p, d end
 		end
-		if best then table.insert(snap.intel, string.format("Treasure chart: possible haul at %s (X %d, Z %d)", best.name, best.pos.X, best.pos.Z)) end
+		if best then table.insert(snap.intel, string.format("Treasure chart: possible haul at %s (X %d, Z %d)", best.name, math.floor(best.pos.X), math.floor(best.pos.Z))) end
 	end
 end
 
@@ -213,7 +214,7 @@ function A.start()
 			local year = os.date("!*t").year
 			for _, player in ipairs(Players:GetPlayers()) do
 				local data, hrp = Data.get(player), Combat.rootOf(player)
-				if data and hrp then
+				if data and hrp and not Guard.flagged(player) then
 					for _, p in ipairs(World.pois) do
 						if data.discovered[p.id] ~= year and (hrp.Position - p.pos).Magnitude < p.radius + 20 then
 							local first = data.discovered[p.id] == nil

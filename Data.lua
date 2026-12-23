@@ -32,50 +32,61 @@ local function retry(fn)
 	return false
 end
 
+local releasing, inflight = {}, 0
+
 local function load(player)
-	local locked = false
-	local ok, data = retry(function()
-		return store:UpdateAsync("p_" .. player.UserId, function(old)
-			old = old or template()
-			local lock = old.lock
-			if lock and lock.server ~= server and os.time() - lock.time < LOCK_SECONDS then
-				locked = true
-				return nil
-			end
-			locked = false
-			old.lock = { server = server, time = os.time() }
-			return old
+	local data, locked
+	-- A server hop can arrive before the old server releases the lock, so wait for it.
+	for _ = 1, 5 do
+		local ok, result = retry(function()
+			return store:UpdateAsync("p_" .. player.UserId, function(old)
+				old = old or template()
+				local lock = old.lock
+				locked = lock ~= nil and lock.server ~= server and os.time() - lock.time < LOCK_SECONDS
+				if locked then return nil end
+				old.lock = { server = server, time = os.time() }
+				return old
+			end)
 		end)
-	end)
-	if not ok or locked or not data then
+		data = ok and result or nil
+		if not ok or not locked or not player.Parent then break end
+		task.wait(7)
+	end
+	if not data or locked then
 		player:Kick("Your save could not be opened safely. Please rejoin in a few minutes.")
 		return
 	end
 	for k, v in pairs(template()) do
 		if data[k] == nil then data[k] = v end
 	end
-	if not player.Parent then
-		Data.profiles[player] = data
-		Data.save(player, true)
-		return
-	end
 	Data.profiles[player] = data
+	if not player.Parent then Data.save(player, true); return end
 	for _, fn in ipairs(Data.onLoaded) do task.spawn(fn, player, data) end
 end
 
 function Data.save(player, release)
 	local data = Data.profiles[player]
 	if not data then return false end
+	if releasing[data] and not release then return false end -- never re-lock a released profile
+	if release then releasing[data] = true end
 	for _, fn in ipairs(Data.beforeSave) do pcall(fn, player, data) end
+	inflight = inflight + 1
+	local stolen = false
 	local ok = retry(function()
 		store:UpdateAsync("p_" .. player.UserId, function(old)
-			if old and old.lock and old.lock.server ~= server then return nil end
+			stolen = old ~= nil and old.lock ~= nil and old.lock.server ~= server
+			if stolen or (releasing[data] and not release) then return nil end
 			data.lock = (not release) and { server = server, time = os.time() } or nil
 			return data
 		end)
 	end)
+	inflight = inflight - 1
 	if release then Data.profiles[player] = nil end
-	return ok
+	if stolen and player.Parent then
+		Data.profiles[player] = nil
+		player:Kick("Your save is open on another server.")
+	end
+	return ok and not stolen
 end
 
 function Data.get(player) return Data.profiles[player] end
@@ -97,7 +108,7 @@ function Data.start()
 			task.spawn(function() Data.save(p, true); pending = pending - 1 end)
 		end
 		local t = os.clock()
-		while pending > 0 and os.clock() - t < 25 do task.wait(0.2) end
+		while (pending > 0 or inflight > 0) and os.clock() - t < 25 do task.wait(0.2) end
 	end)
 end
 return Data

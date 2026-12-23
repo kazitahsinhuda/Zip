@@ -180,6 +180,12 @@ function World.build()
 	spawnPoint.Transparency = 0.5
 end
 
+function World.navigable(pos, margin)
+	local W, D, m = Config.SeaWidth * #Config.Seas, Config.SeaDepth / 2, margin or 0
+	if pos.X >= m and pos.X <= W - m and pos.Z >= -D + m and pos.Z <= D - m then return true end
+	return pos.X >= 500 + m and pos.X <= 2500 - m and pos.Z >= -D - 1000 + m and pos.Z <= -D + m
+end
+
 function World.inSafeZone(pos)
 	for _, z in ipairs(World.safe) do
 		if (Vector3.new(pos.X, 0, pos.Z) - z.pos).Magnitude < z.radius then return true end

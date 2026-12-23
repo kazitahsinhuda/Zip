@@ -7,6 +7,7 @@ local RS = game:GetService("ReplicatedStorage")
 local Config = require(RS.Shared.Config)
 local Data = require(script.Parent.Data)
 local Core = require(script.Parent.Core)
+local Guard = require(script.Parent.Guard)
 local Combat = require(script.Parent.Combat)
 local World = require(script.Parent.World)
 
@@ -67,9 +68,11 @@ Core.action("createCrew", { "string" }, 10, function(player, data, raw)
 	if not name then Core.notify(player, "That name was not allowed."); return end
 	local id, uid = game:GetService("HttpService"):GenerateGUID(false), tostring(player.UserId)
 	local crew = { id = id, name = name, faction = data.faction, leader = uid, members = { [uid] = true }, xp = 0 }
+	if not Core.spend(player, data, 1000) then return end -- pay first, refund on failure
 	if pcall(function() crewStore:SetAsync(id, crew) end) then
-		Core.spend(player, data, 1000)
 		Social.crews[id], data.crewId = crew, id
+	else
+		Core.addBerries(data, 1000)
 	end
 end)
 
@@ -224,7 +227,7 @@ function Social.start()
 					local crews, count, who = {}, 0, nil
 					for _, p in ipairs(Players:GetPlayers()) do
 						local d, hrp = Data.get(p), Combat.rootOf(p)
-						if d and hrp and d.crewId ~= "" and (hrp.Position - poi.flag).Magnitude < 30 then
+						if d and hrp and not Guard.flagged(p) and d.crewId ~= "" and (hrp.Position - poi.flag).Magnitude < 30 then
 							if not crews[d.crewId] then crews[d.crewId], count = true, count + 1 end
 							who = d
 						end
@@ -290,6 +293,7 @@ function Social.start()
 				editCrew(id, function(c) c.xp = (c.xp or 0) + xp; return c end)
 			end
 			if ticks % 4 == 0 then
+				pcall(function() Social.territory = globalStore:GetAsync("territory") or Social.territory end)
 				for id in pairs(Social.crews) do loadCrew(id) end
 			end
 			if ticks % 20 == 0 then -- territory income every 10 minutes

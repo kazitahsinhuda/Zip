@@ -3,6 +3,7 @@ local RS = game:GetService("ReplicatedStorage")
 local Config = require(RS.Shared.Config)
 local Data = require(script.Parent.Data)
 local Core = require(script.Parent.Core)
+local Guard = require(script.Parent.Guard)
 local NPCs = require(script.Parent.NPCs)
 local World = require(script.Parent.World)
 
@@ -22,12 +23,12 @@ local function reduction(player, data)
 	return r
 end
 
-function Combat.canHarm(a, b)
+-- pa/pb let ships be judged by their own position, even when the owner is away from them.
+function Combat.hostile(a, b, pa, pb)
 	local da, db = Data.get(a), Data.get(b)
-	local ra, rb = rootOf(a), rootOf(b)
-	if not (da and db and ra and rb) or a == b then return false end
+	if not (da and db) or a == b then return false end
 	if Combat.duels[a] == b then return true end
-	if World.inSafeZone(ra.Position) or World.inSafeZone(rb.Position) then return false end
+	if World.inSafeZone(pa) or World.inSafeZone(pb) then return false end
 	if da.allies[tostring(b.UserId)] then return false end
 	if da.crewId ~= "" and da.crewId == db.crewId then return false end
 	local side
@@ -35,6 +36,11 @@ function Combat.canHarm(a, b)
 	if side ~= nil then return side end
 	if Combat.contested and Combat.contested(a, b) then return true end
 	return da.faction ~= db.faction
+end
+
+function Combat.canHarm(a, b)
+	local ra, rb = rootOf(a), rootOf(b)
+	return ra ~= nil and rb ~= nil and Combat.hostile(a, b, ra.Position, rb.Position)
 end
 
 local function hitPlayer(attacker, victim, amount)
@@ -81,16 +87,20 @@ local function train(data, key) data.mastery[key] = math.min(500, (data.mastery[
 Core.action("attack", {}, 0.2, function(player, data)
 	local hrp = rootOf(player)
 	local w = Config.Swords[data.sword]
-	if not hrp or not w or not ready(player, "melee", w.cooldown) then return end
+	if not hrp or not w or Guard.flagged(player) or not ready(player, "melee", w.cooldown) then return end
 	if strike(player, hrp.Position, w.range, w.damage * scale(data, data.sword), hrp.CFrame.LookVector) then train(data, data.sword) end
 end)
 
 Core.action("power", {}, 0.5, function(player, data)
 	local hrp = rootOf(player)
 	local p = Config.Powers[data.power]
-	if not hrp or not p or not ready(player, "power", p.cooldown) then return end
+	if not hrp or not p or Guard.flagged(player) or not ready(player, "power", p.cooldown) then return end
 	if p.dash then
-		local hit = workspace:Raycast(hrp.Position, hrp.CFrame.LookVector * p.dash)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { player.Character }
+		local hit = workspace:Raycast(hrp.Position, hrp.CFrame.LookVector * p.dash, params)
+		Guard.allow(player, 1.5)
 		local dist = hit and math.max(0, hit.Distance - 3) or p.dash
 		player.Character:PivotTo(hrp.CFrame + hrp.CFrame.LookVector * dist)
 	end

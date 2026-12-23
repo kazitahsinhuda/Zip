@@ -18,7 +18,7 @@
 
 ## Incomplete or missing
 - Islands are generic blockouts: no distinct Wano/Egghead-scale architecture or cultures
-- No art, animations, sound or music; NPCs are two-part figures that do not animate
+- No art, animations, sound or music; NPCs are plain R15 rigs with default animations (beasts and the gate are still blockouts)
 - No NPC dialogue, story or lore
 - No training areas
 - No crew achievements or formal crew wars
@@ -30,7 +30,8 @@
 - No monetisation
 
 ## Known limitations and risks
-- **No speed/teleport/fly anti-cheat.** Exploiters could cheat exploration, territory and positioning
+- Movement checks are basic (speed, teleport, hovering). Slow speed hacks under 30 studs/s, noclip and combat macros are not detected; thresholds need tuning on real latency
+- A player next to the Abyss Serpent is "under fire" and cannot dock until they sail away
 - Ships are moved by script: characters can ride only while seated; steering with anchored VehicleSeats needs Studio verification
 - Ship collision is a simple island-radius check; no ship-to-ship collision
 - Each server runs its own battle; schedules, scores, overrides, territory, gifts, announcements and rankings are shared
@@ -42,8 +43,11 @@
 - Performance on low-end phones is unmeasured
 
 ## Test status
-Done: Lua syntax check of all files; calendar rules for 2026-2030; title tie/vacancy rules; module reference and client-to-server action checks.
-Not done: anything in Roblox (physics, UI layout, DataStores, MessagingService, multiplayer, mobile, performance).
+**Verified in a simulation only:** startup, profile load and rejoin, purchases, crews, trade, ship launch/move/damage/stranger ejection, teleport revert, melee on an NPC, all five events starting and paying once, non-admin rejection, offline reward on return, Pirate King crowning from seeded data, client rendering every tab.
+
+**Statically checked:** syntax, module references, client-to-server action names, calendar rules.
+
+**Untested:** anything real Roblox does (physics, seats, pathfinding, animations, UI layout, DataStore limits, MessagingService across servers, phones, performance), Rojo build, session-lock contention, shutdown saving.
 
 ## Studio test checklist
 1. Server starts with no errors; you spawn at Port Sunrise
@@ -54,3 +58,7 @@ Not done: anything in Roblox (physics, UI layout, DataStores, MessagingService, 
 6. Confirm a non-admin gets no Admin tab
 7. Two live servers: announcements, gifts, rankings
 8. Title finalisation only happens after a year ends; to test earlier, seed a past year’s ordered stores under a test DataPrefix, lower the minimums and set FirstSeasonYear to that year
+9. NPCs appear as rigged characters, walk, animate, attack, respawn and path around buildings
+10. Steer a ship from the helm (phone and PC); ram islands and other ships; let a stranger touch a seat
+11. With lag (Studio network settings), sprint, dash, fall, sail and respawn: no false corrections in Output
+12. Join a second server immediately after leaving the first: progress intact; shut a server down and rejoin

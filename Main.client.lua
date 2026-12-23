@@ -118,9 +118,9 @@ function pages.Inventory(s)
 	if s.faction == "Pirate" then row("Black market: " .. s.market.name .. " for " .. s.market.price, { { "Buy", function() send("blackMarket") end } }) end
 end
 function pages.Ships(s)
-	row("Board a crew ship near you", { { "Board", function() send("boardShip") end } })
+	row("Your ship and crew ships", { { "Board", function() send("boardShip") end }, { "Dock", function() send("dock") end } })
 	for i, ship in ipairs(s.ships) do
-		row(ship.class .. " +" .. ship.upgrade .. (i == s.activeShip and " [last used]" or ""),
+		row(ship.class .. " +" .. ship.upgrade .. ((ship.damage or 0) > 0 and " (damaged)" or "") .. (i == s.activeShip and " [last used]" or ""),
 			{ { "Launch", function() send("spawnShip", i); window.Visible = false end }, { "Upgrade", function() send("upgradeShip", i) end } })
 	end
 	for _, name in ipairs({ "Sloop", "Brigantine", "Galleon", "Leviathan" }) do
@@ -299,9 +299,11 @@ task.spawn(function()
 			hudText.Text = string.format("%s %s  Lv %d\nBerries %d\nHP %d  |  %s\n%s / %s", state.faction, state.rank, state.level, state.berries,
 				hum and math.ceil(hum.Health) or 0, weather, state.sword, state.power == "" and "no power" or state.power)
 			bar.Size = UDim2.fromScale(hum and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 0, 1)
-			local e = state.events[1]
+			local e, nextUp
+			for _, v in ipairs(state.events) do if v.finish > now and (not e or v.finish < e.finish) then e = v end end
+			for _, v in ipairs(state.upcoming) do if v.start > now and (not nextUp or v.start < nextUp.start) then nextUp = v end end
 			if e then banner.Text = e.kind .. " ends in " .. duration(e.finish - now)
-			else banner.Text = state.upcoming[1].kind .. " in " .. duration(state.upcoming[1].start - now) end
+			elseif nextUp then banner.Text = nextUp.kind .. " in " .. duration(nextUp.start - now) end
 		end
 		task.wait(1)
 	end

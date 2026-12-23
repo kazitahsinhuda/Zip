@@ -24,5 +24,6 @@ Admin.start()
 NPCs.start(World)
 Ships.start()
 Combat.start()
+require(S.Guard).start()
 Data.start() -- last, so every load hook is registered
 print("[MrOtaku] server ready")

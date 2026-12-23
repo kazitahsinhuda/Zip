@@ -32,3 +32,15 @@ First world generation fills a lot of terrain water. For quicker test starts set
 ## Assets
 There are no external models, sounds, animations or images. Everything is built from parts and terrain.
 To replace a blockout, edit `World.lua` (islands), `Ships.lua` `build()` or `NPCs.lua` `spawn()`; keep part names, seats and prompts.
+
+## Changes in the repair pass
+- New `Services/Guard.lua`: server movement checks (revert, log, kick after 12 strikes in 5 min; never bans). Tune the limits at the top.
+- NPCs use real R15 rigs built at startup (blockout fallback). Default Roblox animation ids: verify they play.
+  Extend with `NPCs.register(name, fn)` and `behaviour = name` in a spawn spec (for dialogue, trainers, bosses).
+- Ships: momentum, hull/island/map-edge collision, stranger seat ejection, Dock button, persistent hull damage.
+
+## Tests
+`python3 tests/run.py` (needs a Lua 5.3/5.4 shared library): syntax, calendar and title rules, references, and a simulation
+(`tests/sim.lua`, a rough fake of Roblox) that runs server and client. Passing it does not prove it works in Roblox.
+
+Rojo build: `rojo build -o MrOtaku.rbxlx` (not yet run; Rojo was unavailable).
